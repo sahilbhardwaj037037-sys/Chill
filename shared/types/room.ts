@@ -105,6 +105,7 @@ export interface CreateRoomResult {
   ok: boolean;
   room?: RoomState;
   participantId?: string;
+  reconnectToken?: string;
   error?: string;
 }
 
@@ -117,7 +118,24 @@ export interface JoinRoomResult {
   ok: boolean;
   room?: RoomState;
   participantId?: string;
+  reconnectToken?: string;
   errorCode?: 'ROOM_NOT_FOUND' | 'INVALID_NAME' | 'ROOM_FULL';
+  error?: string;
+}
+
+export interface RejoinRoomPayload {
+  roomId: string;
+  participantId: string;
+  reconnectToken: string;
+}
+
+export interface RejoinRoomResult {
+  ok: boolean;
+  room?: RoomState;
+  participantId?: string;
+  reconnectToken?: string;
+  serverNow?: number;
+  errorCode?: 'ROOM_NOT_FOUND' | 'SESSION_EXPIRED' | 'UNAUTHORIZED';
   error?: string;
 }
 
@@ -222,6 +240,10 @@ export interface ClientToServerEvents {
   'room:join': (
     payload: JoinRoomPayload,
     callback: (res: JoinRoomResult) => void,
+  ) => void;
+  'room:rejoin': (
+    payload: RejoinRoomPayload,
+    callback: (res: RejoinRoomResult) => void,
   ) => void;
   'room:leave': (payload: { roomId: string }) => void;
   'chat:send': (

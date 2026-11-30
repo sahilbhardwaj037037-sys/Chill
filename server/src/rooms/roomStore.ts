@@ -13,17 +13,23 @@ import type {
 import { config } from '../config.js';
 
 /**
- * Stage 1 & Stage 2A In-Memory Room & Transfer Store.
+ * Stage 1, 2A, 2B & 2C In-Memory Room, Transfer, and Playback Store.
  *
- * Limitation: Room and transfer signaling state is stored in process memory only.
- * Movie files are NEVER uploaded to or stored on this server; they travel directly
- * between peers over WebRTC DataChannels.
+ * Limitation: State is stored in process memory only.
+ * Movie files are NEVER uploaded to or stored on this server.
  */
+
+interface InternalParticipant {
+  participant: Participant;
+  reconnectToken: string;
+  socketId: string | null;
+  disconnectTimer?: ReturnType<typeof setTimeout>;
+}
 
 interface InternalRoom {
   roomId: string;
   createdAt: number;
-  participants: Map<string, Participant>;
+  participants: Map<string, InternalParticipant>; // keyed by stable participantId
   messages: ChatMessage[];
   activeTransfer: ActiveTransferSummary | null;
   playback: RoomPlaybackState | null;
@@ -38,10 +44,17 @@ const ACTIVE_STATUSES = new Set<TransferStatus>([
 ]);
 const MIN_CHUNK_BYTES = 16 * 1024;
 const MAX_CHUNK_BYTES = 256 * 1024;
+const DEFAULT_DISCONNECT_GRACE_MS = 15_000;
 
 export class RoomStore {
   private rooms = new Map<string, InternalRoom>();
   private socketToRoom = new Map<string, string>();
+  private socketToParticipant = new Map<string, string>();
+  private readonly disconnectGraceMs: number;
+
+  constructor(options?: { disconnectGraceMs?: number }) {
+    this.disconnectGraceMs = options?.disconnectGraceMs ?? DEFAULT_DISCONNECT_GRACE_MS;
+  }
 
   private generateRoomId(): string {
     let id = '';
@@ -50,6 +63,18 @@ export class RoomStore {
       id = Array.from(bytes, (b) => ROOM_ALPHABET[b % ROOM_ALPHABET.length]).join('');
     } while (this.rooms.has(id));
     return id;
+  }
+
+  private generateReconnectToken(): string {
+    return crypto.randomBytes(24).toString('hex');
+  }
+
+  private tokensMatch(expected: string, provided: string): boolean {
+    if (!expected || !provided || typeof provided !== 'string') return false;
+    const a = Buffer.from(expected, 'utf8');
+    const b = Buffer.from(provided, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
   }
 
   public normalizeRoomId(raw: string): string {
@@ -61,7 +86,6 @@ export class RoomStore {
   }
 
   private sanitizeFileName(raw: string): string {
-    // Strip any path segments or control characters; never expose local paths
     const base = raw.split(/[\\/]/).pop() ?? 'movie.mp4';
     return base.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 180) || 'movie.mp4';
   }
@@ -70,17 +94,39 @@ export class RoomStore {
     return {
       roomId: room.roomId,
       createdAt: room.createdAt,
-      participants: Array.from(room.participants.values()).sort(
-        (a, b) => a.joinedAt - b.joinedAt,
-      ),
+      participants: Array.from(room.participants.values())
+        .map((ip) => ip.participant)
+        .sort((a, b) => a.joinedAt - b.joinedAt),
       messages: [...room.messages],
       activeTransfer: room.activeTransfer ? { ...room.activeTransfer } : null,
       playback: room.playback ? { ...room.playback } : null,
     };
   }
 
+  private getParticipantContext(socketId: string): {
+    roomId: string;
+    room: InternalRoom;
+    participantId: string;
+    entry: InternalParticipant;
+  } | null {
+    const roomId = this.socketToRoom.get(socketId);
+    const participantId = this.socketToParticipant.get(socketId);
+    if (!roomId || !participantId) return null;
+
+    const room = this.rooms.get(roomId);
+    const entry = room?.participants.get(participantId);
+    if (!room || !entry) return null;
+
+    return { roomId, room, participantId, entry };
+  }
+
   public getRoomIdForSocket(socketId: string): string | undefined {
     return this.socketToRoom.get(socketId);
+  }
+
+  public getSocketIdForParticipant(roomId: string, participantId: string): string | null {
+    const room = this.rooms.get(roomId);
+    return room?.participants.get(participantId)?.socketId ?? null;
   }
 
   public getRoomSummary(rawRoomId: string): RoomSummary | null {
@@ -88,10 +134,12 @@ export class RoomStore {
     const room = this.rooms.get(roomId);
     if (!room) return null;
 
-    const host = Array.from(room.participants.values()).find((p) => p.isHost);
+    const host = Array.from(room.participants.values()).find(
+      (ip) => ip.participant.isHost,
+    );
     return {
       roomId: room.roomId,
-      hostName: host?.name ?? 'Host',
+      hostName: host?.participant.name ?? 'Host',
       participantCount: room.participants.size,
       createdAt: room.createdAt,
     };
@@ -100,7 +148,12 @@ export class RoomStore {
   public createRoom(
     socketId: string,
     rawHostName: string,
-  ): { room?: RoomState; participantId?: string; error?: string } {
+  ): {
+    room?: RoomState;
+    participantId?: string;
+    reconnectToken?: string;
+    error?: string;
+  } {
     const hostName = this.sanitizeName(rawHostName);
     if (!hostName) {
       return { error: 'Please enter a display name.' };
@@ -109,8 +162,11 @@ export class RoomStore {
     this.leaveRoom(socketId);
 
     const roomId = this.generateRoomId();
+    const participantId = crypto.randomUUID();
+    const reconnectToken = this.generateReconnectToken();
+
     const host: Participant = {
-      id: socketId,
+      id: participantId,
       name: hostName,
       isHost: true,
       joinedAt: Date.now(),
@@ -119,7 +175,16 @@ export class RoomStore {
     const room: InternalRoom = {
       roomId,
       createdAt: Date.now(),
-      participants: new Map([[socketId, host]]),
+      participants: new Map([
+        [
+          participantId,
+          {
+            participant: host,
+            reconnectToken,
+            socketId,
+          },
+        ],
+      ]),
       messages: [],
       activeTransfer: null,
       playback: null,
@@ -127,10 +192,12 @@ export class RoomStore {
 
     this.rooms.set(roomId, room);
     this.socketToRoom.set(socketId, roomId);
+    this.socketToParticipant.set(socketId, participantId);
 
     return {
       room: this.toRoomState(room),
-      participantId: socketId,
+      participantId,
+      reconnectToken,
     };
   }
 
@@ -141,6 +208,7 @@ export class RoomStore {
   ): {
     room?: RoomState;
     participant?: Participant;
+    reconnectToken?: string;
     errorCode?: 'ROOM_NOT_FOUND' | 'INVALID_NAME' | 'ROOM_FULL';
     error?: string;
   } {
@@ -162,13 +230,17 @@ export class RoomStore {
       };
     }
 
-    const existing = room.participants.get(socketId);
-    if (existing) {
-      existing.name = name;
-      return {
-        room: this.toRoomState(room),
-        participant: existing,
-      };
+    const existingParticipantId = this.socketToParticipant.get(socketId);
+    if (existingParticipantId && this.socketToRoom.get(socketId) === roomId) {
+      const existingEntry = room.participants.get(existingParticipantId);
+      if (existingEntry) {
+        existingEntry.participant.name = name;
+        return {
+          room: this.toRoomState(room),
+          participant: existingEntry.participant,
+          reconnectToken: existingEntry.reconnectToken,
+        };
+      }
     }
 
     if (room.participants.size >= config.maxParticipantsPerRoom) {
@@ -180,19 +252,233 @@ export class RoomStore {
 
     this.leaveRoom(socketId);
 
+    const participantId = crypto.randomUUID();
+    const reconnectToken = this.generateReconnectToken();
     const participant: Participant = {
-      id: socketId,
+      id: participantId,
       name,
       isHost: false,
       joinedAt: Date.now(),
     };
 
-    room.participants.set(socketId, participant);
+    room.participants.set(participantId, {
+      participant,
+      reconnectToken,
+      socketId,
+    });
     this.socketToRoom.set(socketId, roomId);
+    this.socketToParticipant.set(socketId, participantId);
 
     return {
       room: this.toRoomState(room),
       participant,
+      reconnectToken,
+    };
+  }
+
+  public rejoinRoom(
+    socketId: string,
+    rawRoomId: string,
+    participantId: string,
+    reconnectToken: string,
+  ): {
+    ok: boolean;
+    room?: RoomState;
+    participantId?: string;
+    reconnectToken?: string;
+    previousSocketId?: string;
+    serverNow: number;
+    errorCode?: 'ROOM_NOT_FOUND' | 'SESSION_EXPIRED' | 'UNAUTHORIZED';
+    error?: string;
+  } {
+    const serverNow = Date.now();
+    const roomId = this.normalizeRoomId(rawRoomId);
+    const room = this.rooms.get(roomId);
+    if (!room) {
+      return {
+        ok: false,
+        serverNow,
+        errorCode: 'ROOM_NOT_FOUND',
+        error: 'This room no longer exists or has ended.',
+      };
+    }
+
+    const entry = room.participants.get(participantId);
+    if (!entry) {
+      return {
+        ok: false,
+        serverNow,
+        errorCode: 'SESSION_EXPIRED',
+        error: 'Your room session expired. Please rejoin with your name.',
+      };
+    }
+
+    if (!this.tokensMatch(entry.reconnectToken, reconnectToken)) {
+      return {
+        ok: false,
+        serverNow,
+        errorCode: 'UNAUTHORIZED',
+        error: 'Invalid session credentials for this participant.',
+      };
+    }
+
+    if (entry.disconnectTimer) {
+      clearTimeout(entry.disconnectTimer);
+      entry.disconnectTimer = undefined;
+    }
+
+    // If rebinding from a different socket ID, detach old socket mappings cleanly
+    const previousSocketId =
+      entry.socketId && entry.socketId !== socketId ? entry.socketId : undefined;
+    if (previousSocketId) {
+      this.socketToRoom.delete(previousSocketId);
+      this.socketToParticipant.delete(previousSocketId);
+    }
+
+    // If this socket was previously in a different room, leave that room first
+    const priorRoom = this.socketToRoom.get(socketId);
+    if (priorRoom && priorRoom !== roomId) {
+      this.leaveRoom(socketId);
+    }
+
+    entry.socketId = socketId;
+    this.socketToRoom.set(socketId, roomId);
+    this.socketToParticipant.set(socketId, participantId);
+
+    return {
+      ok: true,
+      room: this.toRoomState(room),
+      participantId: entry.participant.id,
+      reconnectToken: entry.reconnectToken,
+      previousSocketId,
+      serverNow,
+    };
+  }
+
+  public markDisconnected(
+    socketId: string,
+    onGraceExpired: (result: {
+      roomId: string;
+      leftParticipant: Participant;
+      updatedRoom?: RoomState;
+      closed: boolean;
+    }) => void,
+  ): {
+    roomId?: string;
+    cancelledTransfer?: ActiveTransferSummary;
+  } {
+    const ctx = this.getParticipantContext(socketId);
+    if (!ctx) return {};
+
+    const { roomId, room, participantId, entry } = ctx;
+    this.socketToRoom.delete(socketId);
+    this.socketToParticipant.delete(socketId);
+    entry.socketId = null;
+
+    // P2P DataChannel transfers are not resumable; cancel immediately on disconnect
+    let cancelledTransfer: ActiveTransferSummary | undefined;
+    if (
+      room.activeTransfer &&
+      ACTIVE_STATUSES.has(room.activeTransfer.status) &&
+      (room.activeTransfer.senderId === participantId ||
+        room.activeTransfer.receiverId === participantId)
+    ) {
+      room.activeTransfer = {
+        ...room.activeTransfer,
+        status: 'cancelled',
+        reason: `${entry.participant.name} disconnected.`,
+        updatedAt: Date.now(),
+      };
+      cancelledTransfer = { ...room.activeTransfer };
+    }
+
+    if (entry.disconnectTimer) {
+      clearTimeout(entry.disconnectTimer);
+    }
+
+    entry.disconnectTimer = setTimeout(() => {
+      entry.disconnectTimer = undefined;
+      // Only remove if they haven't reconnected onto a new socket
+      if (entry.socketId !== null) return;
+      const removal = this.removeParticipantFromRoom(roomId, participantId);
+      if (removal.leftParticipant) {
+        onGraceExpired({
+          roomId,
+          leftParticipant: removal.leftParticipant,
+          updatedRoom: removal.updatedRoom,
+          closed: removal.closed,
+        });
+      }
+    }, this.disconnectGraceMs);
+
+    return { roomId, cancelledTransfer };
+  }
+
+  private removeParticipantFromRoom(
+    roomId: string,
+    participantId: string,
+  ): {
+    leftParticipant?: Participant;
+    updatedRoom?: RoomState;
+    cancelledTransfer?: ActiveTransferSummary;
+    closed: boolean;
+  } {
+    const room = this.rooms.get(roomId);
+    if (!room) return { closed: true };
+
+    const entry = room.participants.get(participantId);
+    if (!entry) return { closed: false };
+
+    if (entry.disconnectTimer) {
+      clearTimeout(entry.disconnectTimer);
+      entry.disconnectTimer = undefined;
+    }
+
+    if (entry.socketId) {
+      this.socketToRoom.delete(entry.socketId);
+      this.socketToParticipant.delete(entry.socketId);
+    }
+
+    const leftParticipant = entry.participant;
+    room.participants.delete(participantId);
+
+    if (room.participants.size === 0) {
+      this.rooms.delete(roomId);
+      return { leftParticipant, closed: true };
+    }
+
+    if (leftParticipant.isHost) {
+      const candidates = Array.from(room.participants.values()).sort(
+        (a, b) => a.participant.joinedAt - b.participant.joinedAt,
+      );
+      // Prefer an actively connected participant for host promotion
+      const nextHost = candidates.find((c) => c.socketId !== null) ?? candidates[0];
+      if (nextHost) {
+        nextHost.participant.isHost = true;
+      }
+    }
+
+    let cancelledTransfer: ActiveTransferSummary | undefined;
+    if (
+      room.activeTransfer &&
+      ACTIVE_STATUSES.has(room.activeTransfer.status) &&
+      (room.activeTransfer.senderId === participantId ||
+        room.activeTransfer.receiverId === participantId)
+    ) {
+      room.activeTransfer = {
+        ...room.activeTransfer,
+        status: 'cancelled',
+        reason: `${leftParticipant.name} left the room.`,
+        updatedAt: Date.now(),
+      };
+      cancelledTransfer = { ...room.activeTransfer };
+    }
+
+    return {
+      leftParticipant,
+      updatedRoom: this.toRoomState(room),
+      cancelledTransfer,
+      closed: false,
     };
   }
 
@@ -204,52 +490,14 @@ export class RoomStore {
     closed?: boolean;
   } {
     const roomId = this.socketToRoom.get(socketId);
-    if (!roomId) return {};
+    const participantId = this.socketToParticipant.get(socketId);
+    if (!roomId || !participantId) return {};
 
     this.socketToRoom.delete(socketId);
-    const room = this.rooms.get(roomId);
-    if (!room) return {};
+    this.socketToParticipant.delete(socketId);
 
-    const leftParticipant = room.participants.get(socketId);
-    room.participants.delete(socketId);
-
-    if (room.participants.size === 0) {
-      this.rooms.delete(roomId);
-      return { roomId, leftParticipant, closed: true };
-    }
-
-    if (leftParticipant?.isHost) {
-      const nextHost = Array.from(room.participants.values()).sort(
-        (a, b) => a.joinedAt - b.joinedAt,
-      )[0];
-      if (nextHost) {
-        nextHost.isHost = true;
-      }
-    }
-
-    let cancelledTransfer: ActiveTransferSummary | undefined;
-    if (
-      room.activeTransfer &&
-      ACTIVE_STATUSES.has(room.activeTransfer.status) &&
-      (room.activeTransfer.senderId === socketId ||
-        room.activeTransfer.receiverId === socketId)
-    ) {
-      room.activeTransfer = {
-        ...room.activeTransfer,
-        status: 'cancelled',
-        reason: `${leftParticipant?.name ?? 'A participant'} left the room.`,
-        updatedAt: Date.now(),
-      };
-      cancelledTransfer = { ...room.activeTransfer };
-    }
-
-    return {
-      roomId,
-      leftParticipant,
-      updatedRoom: this.toRoomState(room),
-      cancelledTransfer,
-      closed: false,
-    };
+    const res = this.removeParticipantFromRoom(roomId, participantId);
+    return { roomId, ...res };
   }
 
   public addMessage(
@@ -258,14 +506,12 @@ export class RoomStore {
     rawText: string,
   ): { message?: ChatMessage; error?: string } {
     const roomId = this.normalizeRoomId(rawRoomId);
-    const room = this.rooms.get(roomId);
-    if (!room) {
-      return { error: 'Room not found.' };
-    }
-
-    const sender = room.participants.get(socketId);
-    if (!sender) {
-      return { error: 'You are not a member of this room.' };
+    const ctx = this.getParticipantContext(socketId);
+    if (!ctx || ctx.roomId !== roomId) {
+      const room = this.rooms.get(roomId);
+      return {
+        error: room ? 'You are not a member of this room.' : 'Room not found.',
+      };
     }
 
     const text = rawText.trim().slice(0, config.maxMessageLength);
@@ -276,40 +522,35 @@ export class RoomStore {
     const message: ChatMessage = {
       id: crypto.randomUUID(),
       roomId,
-      senderId: sender.id,
-      senderName: sender.name,
-      isHost: sender.isHost,
+      senderId: ctx.participantId,
+      senderName: ctx.entry.participant.name,
+      isHost: ctx.entry.participant.isHost,
       text,
       timestamp: Date.now(),
     };
 
-    room.messages.push(message);
-    if (room.messages.length > config.maxChatHistory) {
-      room.messages.shift();
+    ctx.room.messages.push(message);
+    if (ctx.room.messages.length > config.maxChatHistory) {
+      ctx.room.messages.shift();
     }
 
     return { message };
   }
 
   public requestTransfer(
-    senderId: string,
+    senderSocketId: string,
     receiverId: string,
     rawMetadata: TransferMetadata,
   ): { transfer?: ActiveTransferSummary; error?: string } {
-    const roomId = this.socketToRoom.get(senderId);
-    if (!roomId) {
+    const ctx = this.getParticipantContext(senderSocketId);
+    if (!ctx) {
       return { error: 'You are not in an active room.' };
     }
 
-    const room = this.rooms.get(roomId);
-    if (!room) {
-      return { error: 'Room not found.' };
-    }
-
-    const sender = room.participants.get(senderId);
-    const receiver = room.participants.get(receiverId);
-    if (!sender || !receiver) {
-      return { error: 'Selected receiver is not in this room.' };
+    const { roomId, room, participantId: senderId, entry: senderEntry } = ctx;
+    const receiverEntry = room.participants.get(receiverId);
+    if (!receiverEntry || receiverEntry.socketId === null) {
+      return { error: 'Selected receiver is not currently connected to this room.' };
     }
     if (senderId === receiverId) {
       return { error: 'You cannot transfer a file to yourself.' };
@@ -351,10 +592,10 @@ export class RoomStore {
     const transfer: ActiveTransferSummary = {
       transferId: crypto.randomUUID(),
       roomId,
-      senderId: sender.id,
-      senderName: sender.name,
-      receiverId: receiver.id,
-      receiverName: receiver.name,
+      senderId,
+      senderName: senderEntry.participant.name,
+      receiverId,
+      receiverName: receiverEntry.participant.name,
       metadata: {
         fileName,
         fileSizeBytes: rawMetadata.fileSizeBytes,
@@ -373,22 +614,21 @@ export class RoomStore {
   }
 
   public respondToTransfer(
-    receiverId: string,
+    receiverSocketId: string,
     transferId: string,
     accepted: boolean,
     reason?: string,
   ): { transfer?: ActiveTransferSummary; error?: string } {
-    const roomId = this.socketToRoom.get(receiverId);
-    const room = roomId ? this.rooms.get(roomId) : undefined;
-    if (!room || !room.activeTransfer) {
+    const ctx = this.getParticipantContext(receiverSocketId);
+    if (!ctx || !ctx.room.activeTransfer) {
       return { error: 'No active transfer request found.' };
     }
 
-    const transfer = room.activeTransfer;
+    const transfer = ctx.room.activeTransfer;
     if (transfer.transferId !== transferId) {
       return { error: 'Transfer ID mismatch.' };
     }
-    if (transfer.receiverId !== receiverId) {
+    if (transfer.receiverId !== ctx.participantId) {
       return { error: 'Only the designated receiver can respond to this request.' };
     }
     if (transfer.status !== 'requested') {
@@ -403,55 +643,51 @@ export class RoomStore {
   }
 
   public cancelTransfer(
-    actorId: string,
+    actorSocketId: string,
     transferId: string,
     reason?: string,
   ): { transfer?: ActiveTransferSummary; error?: string } {
-    const roomId = this.socketToRoom.get(actorId);
-    const room = roomId ? this.rooms.get(roomId) : undefined;
-    if (!room || !room.activeTransfer) {
+    const ctx = this.getParticipantContext(actorSocketId);
+    if (!ctx || !ctx.room.activeTransfer) {
       return { error: 'No active transfer found.' };
     }
 
-    const transfer = room.activeTransfer;
+    const transfer = ctx.room.activeTransfer;
     if (transfer.transferId !== transferId) {
       return { error: 'Transfer ID mismatch.' };
     }
-    if (transfer.senderId !== actorId && transfer.receiverId !== actorId) {
+    if (transfer.senderId !== ctx.participantId && transfer.receiverId !== ctx.participantId) {
       return { error: 'Only transfer participants can cancel this transfer.' };
     }
     if (!ACTIVE_STATUSES.has(transfer.status)) {
       return { error: 'Transfer is already finished.' };
     }
 
-    const actor = room.participants.get(actorId);
     transfer.status = 'cancelled';
     transfer.reason =
       reason?.trim().slice(0, 160) ||
-      `Cancelled by ${actor?.name ?? 'participant'}.`;
+      `Cancelled by ${ctx.entry.participant.name}.`;
     transfer.updatedAt = Date.now();
 
     return { transfer: { ...transfer } };
   }
 
   public updateTransferProgress(
-    actorId: string,
+    actorSocketId: string,
     transferId: string,
     status: 'transferring' | 'verifying' | 'completed' | 'failed',
     bytesTransferred: number,
     reason?: string,
   ): { transfer?: ActiveTransferSummary } {
-    const roomId = this.socketToRoom.get(actorId);
-    const room = roomId ? this.rooms.get(roomId) : undefined;
-    if (!room || !room.activeTransfer) return {};
+    const ctx = this.getParticipantContext(actorSocketId);
+    if (!ctx || !ctx.room.activeTransfer) return {};
 
-    const transfer = room.activeTransfer;
+    const transfer = ctx.room.activeTransfer;
     if (transfer.transferId !== transferId) return {};
-    if (transfer.senderId !== actorId && transfer.receiverId !== actorId) return {};
+    if (transfer.senderId !== ctx.participantId && transfer.receiverId !== ctx.participantId) return {};
     if (!ACTIVE_STATUSES.has(transfer.status)) return {};
 
-    // Receiver is authoritative for completion/verification; either peer can report failure
-    if ((status === 'completed' || status === 'verifying') && actorId !== transfer.receiverId) {
+    if ((status === 'completed' || status === 'verifying') && ctx.participantId !== transfer.receiverId) {
       return {};
     }
 
@@ -459,7 +695,6 @@ export class RoomStore {
     if (status === 'completed') {
       transfer.bytesTransferred = transfer.metadata.fileSizeBytes;
     } else if (status === 'failed') {
-      // Preserve last receiver-confirmed bytes unless actor provided a valid bounded count <= existing
       if (
         Number.isFinite(bytesTransferred) &&
         bytesTransferred >= transfer.bytesTransferred &&
@@ -477,18 +712,16 @@ export class RoomStore {
   }
 
   public acknowledgeTransferBytes(
-    actorId: string,
+    actorSocketId: string,
     transferId: string,
     confirmedBytes: number,
   ): { transfer?: ActiveTransferSummary } {
-    const roomId = this.socketToRoom.get(actorId);
-    const room = roomId ? this.rooms.get(roomId) : undefined;
-    if (!room || !room.activeTransfer) return {};
+    const ctx = this.getParticipantContext(actorSocketId);
+    if (!ctx || !ctx.room.activeTransfer) return {};
 
-    const transfer = room.activeTransfer;
+    const transfer = ctx.room.activeTransfer;
     if (transfer.transferId !== transferId) return {};
-    // Only the designated receiver can acknowledge bytes written to OPFS
-    if (actorId !== transfer.receiverId) return {};
+    if (ctx.participantId !== transfer.receiverId) return {};
     if (!ACTIVE_STATUSES.has(transfer.status)) return {};
 
     if (
@@ -510,75 +743,65 @@ export class RoomStore {
   }
 
   public clearTransfer(
-    actorId: string,
+    actorSocketId: string,
     transferId: string,
   ): { roomId?: string; ok: boolean; error?: string } {
-    const roomId = this.socketToRoom.get(actorId);
-    const room = roomId ? this.rooms.get(roomId) : undefined;
-    if (!room || !room.activeTransfer) {
+    const ctx = this.getParticipantContext(actorSocketId);
+    if (!ctx || !ctx.room.activeTransfer) {
       return { ok: false, error: 'No transfer to clear.' };
     }
 
-    if (room.activeTransfer.transferId !== transferId) {
+    if (ctx.room.activeTransfer.transferId !== transferId) {
       return { ok: false, error: 'Transfer ID mismatch.' };
     }
 
-    if (ACTIVE_STATUSES.has(room.activeTransfer.status)) {
+    if (ACTIVE_STATUSES.has(ctx.room.activeTransfer.status)) {
       return { ok: false, error: 'Cancel the active transfer before clearing.' };
     }
 
     if (
-      room.activeTransfer.senderId !== actorId &&
-      room.activeTransfer.receiverId !== actorId
+      ctx.room.activeTransfer.senderId !== ctx.participantId &&
+      ctx.room.activeTransfer.receiverId !== ctx.participantId
     ) {
       return { ok: false, error: 'Only transfer participants can clear this state.' };
     }
 
-    room.activeTransfer = null;
-    return { roomId, ok: true };
+    ctx.room.activeTransfer = null;
+    return { roomId: ctx.roomId, ok: true };
   }
 
   public authorizeSignaling(
-    fromId: string,
-    targetId: string,
+    fromSocketId: string,
+    targetParticipantId: string,
     transferId: string,
-  ): boolean {
-    const roomId = this.socketToRoom.get(fromId);
-    if (!roomId || this.socketToRoom.get(targetId) !== roomId) {
-      return false;
-    }
+  ): { fromParticipantId: string; targetSocketId: string } | null {
+    const ctx = this.getParticipantContext(fromSocketId);
+    if (!ctx) return null;
 
-    const room = this.rooms.get(roomId);
-    const transfer = room?.activeTransfer;
-    if (!transfer || transfer.transferId !== transferId) {
-      return false;
-    }
-
-    if (!ACTIVE_STATUSES.has(transfer.status)) {
-      return false;
-    }
+    const { room, participantId: fromId } = ctx;
+    const transfer = room.activeTransfer;
+    if (!transfer || transfer.transferId !== transferId) return null;
+    if (!ACTIVE_STATUSES.has(transfer.status)) return null;
 
     const validPair =
-      (transfer.senderId === fromId && transfer.receiverId === targetId) ||
-      (transfer.receiverId === fromId && transfer.senderId === targetId);
+      (transfer.senderId === fromId && transfer.receiverId === targetParticipantId) ||
+      (transfer.receiverId === fromId && transfer.senderId === targetParticipantId);
+    if (!validPair) return null;
 
-    return validPair;
+    const targetSocketId = room.participants.get(targetParticipantId)?.socketId;
+    if (!targetSocketId) return null;
+
+    return { fromParticipantId: fromId, targetSocketId };
   }
 
   public applyPlaybackCommand(
-    actorId: string,
+    actorSocketId: string,
     payload: PlaybackCommandPayload,
   ): { roomId?: string; playback?: RoomPlaybackState; serverNow: number; error?: string } {
     const serverNow = Date.now();
-    const roomId = this.socketToRoom.get(actorId);
-    if (!roomId) {
+    const ctx = this.getParticipantContext(actorSocketId);
+    if (!ctx) {
       return { serverNow, error: 'You are not in an active room.' };
-    }
-
-    const room = this.rooms.get(roomId);
-    const actor = room?.participants.get(actorId);
-    if (!room || !actor) {
-      return { serverNow, error: 'Unauthorized room participant.' };
     }
 
     const mediaId = typeof payload?.mediaId === 'string' ? payload.mediaId.trim().slice(0, 240) : '';
@@ -601,7 +824,7 @@ export class RoomStore {
       return { serverNow, error: 'Invalid playback position.' };
     }
 
-    const prev = room.playback;
+    const prev = ctx.room.playback;
     const nextIsPlaying =
       action === 'play'
         ? true
@@ -617,26 +840,39 @@ export class RoomStore {
       isPlaying: nextIsPlaying,
       positionSeconds,
       updatedAt: serverNow,
-      actorId: actor.id,
-      actorName: actor.name,
+      actorId: ctx.participantId,
+      actorName: ctx.entry.participant.name,
       seq: (prev?.seq ?? 0) + 1,
     };
 
-    room.playback = playback;
-    return { roomId, playback: { ...playback }, serverNow };
+    ctx.room.playback = playback;
+    return { roomId: ctx.roomId, playback: { ...playback }, serverNow };
   }
 
-  public getPlaybackState(actorId: string): {
+  public getPlaybackState(actorSocketId: string): {
     playback: RoomPlaybackState | null;
     serverNow: number;
   } {
     const serverNow = Date.now();
-    const roomId = this.socketToRoom.get(actorId);
-    const room = roomId ? this.rooms.get(roomId) : undefined;
+    const ctx = this.getParticipantContext(actorSocketId);
     return {
-      playback: room?.playback ? { ...room.playback } : null,
+      playback: ctx?.room.playback ? { ...ctx.room.playback } : null,
       serverNow,
     };
+  }
+
+  public dispose(): void {
+    for (const room of this.rooms.values()) {
+      for (const entry of room.participants.values()) {
+        if (entry.disconnectTimer) {
+          clearTimeout(entry.disconnectTimer);
+          entry.disconnectTimer = undefined;
+        }
+      }
+    }
+    this.rooms.clear();
+    this.socketToRoom.clear();
+    this.socketToParticipant.clear();
   }
 
   public getActiveRoomCount(): number {

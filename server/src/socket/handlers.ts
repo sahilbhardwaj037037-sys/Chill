@@ -12,7 +12,7 @@ export function registerSocketHandlers(io: TypedServer, store: RoomStore): void 
   io.on('connection', (socket: TypedSocket) => {
     socket.on('room:create', (payload, callback) => {
       const result = store.createRoom(socket.id, payload?.hostName ?? '');
-      if (!result.room || !result.participantId) {
+      if (!result.room || !result.participantId || !result.reconnectToken) {
         callback({ ok: false, error: result.error ?? 'Could not create room.' });
         return;
       }
@@ -22,6 +22,7 @@ export function registerSocketHandlers(io: TypedServer, store: RoomStore): void 
         ok: true,
         room: result.room,
         participantId: result.participantId,
+        reconnectToken: result.reconnectToken,
       });
     });
 
@@ -32,7 +33,7 @@ export function registerSocketHandlers(io: TypedServer, store: RoomStore): void 
         payload?.name ?? '',
       );
 
-      if (!result.room || !result.participant) {
+      if (!result.room || !result.participant || !result.reconnectToken) {
         callback({
           ok: false,
           errorCode: result.errorCode,
@@ -49,11 +50,49 @@ export function registerSocketHandlers(io: TypedServer, store: RoomStore): void 
         ok: true,
         room: result.room,
         participantId: result.participant.id,
+        reconnectToken: result.reconnectToken,
+      });
+    });
+
+    socket.on('room:rejoin', (payload, callback) => {
+      const result = store.rejoinRoom(
+        socket.id,
+        payload?.roomId ?? '',
+        payload?.participantId ?? '',
+        payload?.reconnectToken ?? '',
+      );
+
+      if (!result.ok || !result.room || !result.participantId) {
+        callback({
+          ok: false,
+          serverNow: result.serverNow,
+          errorCode: result.errorCode,
+          error: result.error ?? 'Unable to restore room session.',
+        });
+        return;
+      }
+
+      if (result.previousSocketId) {
+        const previousSocket = io.sockets.sockets.get(result.previousSocketId);
+        if (previousSocket) {
+          previousSocket.leave(result.room.roomId);
+          previousSocket.disconnect(true);
+        }
+      }
+
+      socket.join(result.room.roomId);
+      io.to(result.room.roomId).emit('room:updated', result.room);
+      callback({
+        ok: true,
+        room: result.room,
+        participantId: result.participantId,
+        reconnectToken: result.reconnectToken,
+        serverNow: result.serverNow,
       });
     });
 
     socket.on('room:leave', () => {
-      handleLeave(io, store, socket);
+      handleExplicitLeave(io, store, socket);
     });
 
     socket.on('chat:send', (payload, callback) => {
@@ -184,45 +223,76 @@ export function registerSocketHandlers(io: TypedServer, store: RoomStore): void 
     });
 
     socket.on('webrtc:offer', (payload) => {
-      if (!store.authorizeSignaling(socket.id, payload?.targetId, payload?.transferId)) {
-        return;
-      }
-      io.to(payload.targetId).emit('webrtc:offer', {
+      const auth = store.authorizeSignaling(
+        socket.id,
+        payload?.targetId,
+        payload?.transferId,
+      );
+      if (!auth) return;
+
+      io.to(auth.targetSocketId).emit('webrtc:offer', {
         transferId: payload.transferId,
-        fromId: socket.id,
+        fromId: auth.fromParticipantId,
         sdp: payload.sdp,
       });
     });
 
     socket.on('webrtc:answer', (payload) => {
-      if (!store.authorizeSignaling(socket.id, payload?.targetId, payload?.transferId)) {
-        return;
-      }
-      io.to(payload.targetId).emit('webrtc:answer', {
+      const auth = store.authorizeSignaling(
+        socket.id,
+        payload?.targetId,
+        payload?.transferId,
+      );
+      if (!auth) return;
+
+      io.to(auth.targetSocketId).emit('webrtc:answer', {
         transferId: payload.transferId,
-        fromId: socket.id,
+        fromId: auth.fromParticipantId,
         sdp: payload.sdp,
       });
     });
 
     socket.on('webrtc:ice-candidate', (payload) => {
-      if (!store.authorizeSignaling(socket.id, payload?.targetId, payload?.transferId)) {
-        return;
-      }
-      io.to(payload.targetId).emit('webrtc:ice-candidate', {
+      const auth = store.authorizeSignaling(
+        socket.id,
+        payload?.targetId,
+        payload?.transferId,
+      );
+      if (!auth) return;
+
+      io.to(auth.targetSocketId).emit('webrtc:ice-candidate', {
         transferId: payload.transferId,
-        fromId: socket.id,
+        fromId: auth.fromParticipantId,
         candidate: payload.candidate,
       });
     });
 
     socket.on('disconnect', () => {
-      handleLeave(io, store, socket);
+      const { roomId, cancelledTransfer } = store.markDisconnected(
+        socket.id,
+        ({ roomId: expiredRoomId, leftParticipant, updatedRoom, closed }) => {
+          if (!closed && updatedRoom) {
+            io.to(expiredRoomId).emit('participant:left', {
+              id: leftParticipant.id,
+              name: leftParticipant.name,
+            });
+            io.to(expiredRoomId).emit('room:updated', updatedRoom);
+          }
+        },
+      );
+
+      if (roomId && cancelledTransfer) {
+        io.to(roomId).emit('transfer:updated', cancelledTransfer);
+      }
     });
   });
 }
 
-function handleLeave(io: TypedServer, store: RoomStore, socket: TypedSocket): void {
+function handleExplicitLeave(
+  io: TypedServer,
+  store: RoomStore,
+  socket: TypedSocket,
+): void {
   const { roomId, leftParticipant, updatedRoom, cancelledTransfer, closed } =
     store.leaveRoom(socket.id);
   if (!roomId) return;

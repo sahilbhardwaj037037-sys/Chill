@@ -51,6 +51,7 @@ interface SocketContextValue {
   room: RoomState | null;
   participantId: string | null;
   lastError: string | null;
+  recoveryError: string | null;
   createRoom: (hostName: string) => Promise<CreateRoomResult>;
   joinRoom: (roomId: string, name: string) => Promise<JoinRoomResult>;
   leaveRoom: () => void;
@@ -104,8 +105,15 @@ export function SocketProvider({ children }: { children: ReactNode }) {
   const [room, setRoom] = useState<RoomState | null>(null);
   const [participantId, setParticipantId] = useState<string | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const [clockOffsetMs, setClockOffsetMs] = useState<number>(0);
   const signalingCallbacksRef = useRef<WebRTCSignalingCallbacks | null>(null);
+  const sessionRef = useRef<{
+    roomId: string;
+    participantId: string;
+    reconnectToken: string;
+  } | null>(null);
+  const rejoinInFlightRef = useRef(false);
 
   const ensureConnected = useCallback((): Promise<void> => {
     if (socket.connected) {
@@ -162,6 +170,47 @@ export function SocketProvider({ children }: { children: ReactNode }) {
     };
 
     const onConnect = () => {
+      const saved = sessionRef.current;
+      if (saved) {
+        if (rejoinInFlightRef.current) return;
+        rejoinInFlightRef.current = true;
+        setPhase('reconnecting');
+
+        socket.emit(
+          'room:rejoin',
+          {
+            roomId: saved.roomId,
+            participantId: saved.participantId,
+            reconnectToken: saved.reconnectToken,
+          },
+          (res) => {
+            rejoinInFlightRef.current = false;
+            if (res.ok && res.room && res.participantId) {
+              sessionRef.current = {
+                roomId: res.room.roomId,
+                participantId: res.participantId,
+                reconnectToken: res.reconnectToken ?? saved.reconnectToken,
+              };
+              setRoom(res.room);
+              setParticipantId(res.participantId);
+              setPhase('connected');
+              setLastError(null);
+              setRecoveryError(null);
+              syncClockAndPlayback();
+            } else {
+              sessionRef.current = null;
+              setRoom(null);
+              setParticipantId(null);
+              setPhase('connected');
+              setRecoveryError(
+                res.error ?? 'Your room session expired or this room has ended.',
+              );
+            }
+          },
+        );
+        return;
+      }
+
       setPhase('connected');
       setLastError(null);
       syncClockAndPlayback();
@@ -196,9 +245,11 @@ export function SocketProvider({ children }: { children: ReactNode }) {
     };
 
     const onRoomClosed = (reason: string) => {
+      sessionRef.current = null;
       setRoom(null);
       setParticipantId(null);
       setLastError(reason);
+      setRecoveryError(reason);
     };
 
     const onTransferUpdated = (transfer: ActiveTransferSummary | null) => {
@@ -292,10 +343,16 @@ export function SocketProvider({ children }: { children: ReactNode }) {
 
       return new Promise((resolve) => {
         socket.emit('room:create', { hostName }, (res) => {
-          if (res.ok && res.room && res.participantId) {
+          if (res.ok && res.room && res.participantId && res.reconnectToken) {
+            sessionRef.current = {
+              roomId: res.room.roomId,
+              participantId: res.participantId,
+              reconnectToken: res.reconnectToken,
+            };
             setRoom(res.room);
             setParticipantId(res.participantId);
             setLastError(null);
+            setRecoveryError(null);
           }
           resolve(res);
         });
@@ -314,10 +371,16 @@ export function SocketProvider({ children }: { children: ReactNode }) {
 
       return new Promise((resolve) => {
         socket.emit('room:join', { roomId, name }, (res) => {
-          if (res.ok && res.room && res.participantId) {
+          if (res.ok && res.room && res.participantId && res.reconnectToken) {
+            sessionRef.current = {
+              roomId: res.room.roomId,
+              participantId: res.participantId,
+              reconnectToken: res.reconnectToken,
+            };
             setRoom(res.room);
             setParticipantId(res.participantId);
             setLastError(null);
+            setRecoveryError(null);
           }
           resolve(res);
         });
@@ -330,8 +393,10 @@ export function SocketProvider({ children }: { children: ReactNode }) {
     if (room) {
       socket.emit('room:leave', { roomId: room.roomId });
     }
+    sessionRef.current = null;
     setRoom(null);
     setParticipantId(null);
+    setRecoveryError(null);
   }, [room, socket]);
 
   const sendMessage = useCallback(
@@ -492,6 +557,7 @@ export function SocketProvider({ children }: { children: ReactNode }) {
       room,
       participantId,
       lastError,
+      recoveryError,
       createRoom,
       joinRoom,
       leaveRoom,
@@ -516,6 +582,7 @@ export function SocketProvider({ children }: { children: ReactNode }) {
       room,
       participantId,
       lastError,
+      recoveryError,
       createRoom,
       joinRoom,
       leaveRoom,

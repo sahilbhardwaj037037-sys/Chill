@@ -30,6 +30,7 @@ export function WatchRoomPage() {
     room,
     participantId,
     lastError,
+    recoveryError,
     leaveRoom,
     sendMessage,
     reconnect,
@@ -55,10 +56,16 @@ export function WatchRoomPage() {
 
   // Redirect to Join page if user opens /room/:roomId directly without joining
   useEffect(() => {
-    if (!room && roomId && phase !== 'connecting' && phase !== 'reconnecting') {
+    if (
+      !room &&
+      roomId &&
+      !recoveryError &&
+      phase !== 'connecting' &&
+      phase !== 'reconnecting'
+    ) {
       navigate(`/join/${roomId}`, { replace: true });
     }
-  }, [room, roomId, phase, navigate]);
+  }, [room, roomId, recoveryError, phase, navigate]);
 
   // Revoke object URL on movie change or unmount
   useEffect(() => {
@@ -160,8 +167,19 @@ export function WatchRoomPage() {
   if (!room) {
     return (
       <div className="min-h-dvh flex items-center justify-center p-4 bg-[var(--bg-canvas)]">
-        <div className="w-full max-w-md">
-          <StatusBanner kind="connecting" message="Entering watch room…" />
+        <div className="w-full max-w-md space-y-4">
+          {recoveryError ? (
+            <>
+              <StatusBanner
+                kind="room_unavailable"
+                message={recoveryError}
+                onRetry={() => navigate(roomId ? `/join/${roomId}` : '/')}
+                actionLabel={roomId ? 'Rejoin Room' : 'Back to Home'}
+              />
+            </>
+          ) : (
+            <StatusBanner kind="connecting" message="Entering watch room…" />
+          )}
         </div>
       </div>
     );
