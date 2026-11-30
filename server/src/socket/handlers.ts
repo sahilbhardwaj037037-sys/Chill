@@ -72,8 +72,125 @@ export function registerSocketHandlers(io: TypedServer, store: RoomStore): void 
       callback?.({ ok: true });
     });
 
-    // Stage 2: WebRTC signaling (offer, answer, ice-candidate) and
-    // host-authoritative playback sync events will be registered here.
+    // Stage 2A: Transfer negotiation & authorized WebRTC signaling
+    socket.on('transfer:request', (payload, callback) => {
+      const result = store.requestTransfer(
+        socket.id,
+        payload?.receiverId ?? '',
+        payload?.metadata,
+      );
+
+      if (!result.transfer) {
+        callback({ ok: false, error: result.error ?? 'Could not start transfer.' });
+        return;
+      }
+
+      io.to(result.transfer.roomId).emit('transfer:updated', result.transfer);
+      callback({ ok: true, transfer: result.transfer });
+    });
+
+    socket.on('transfer:respond', (payload, callback) => {
+      const result = store.respondToTransfer(
+        socket.id,
+        payload?.transferId ?? '',
+        Boolean(payload?.accepted),
+        payload?.reason,
+      );
+
+      if (!result.transfer) {
+        callback?.({ ok: false, error: result.error ?? 'Could not respond to transfer.' });
+        return;
+      }
+
+      io.to(result.transfer.roomId).emit('transfer:updated', result.transfer);
+      callback?.({ ok: true });
+    });
+
+    socket.on('transfer:cancel', (payload, callback) => {
+      const result = store.cancelTransfer(
+        socket.id,
+        payload?.transferId ?? '',
+        payload?.reason,
+      );
+
+      if (!result.transfer) {
+        callback?.({ ok: false, error: result.error ?? 'Could not cancel transfer.' });
+        return;
+      }
+
+      io.to(result.transfer.roomId).emit('transfer:updated', result.transfer);
+      callback?.({ ok: true });
+    });
+
+    socket.on('transfer:progress', (payload) => {
+      const result = store.updateTransferProgress(
+        socket.id,
+        payload?.transferId ?? '',
+        payload?.status,
+        payload?.bytesTransferred ?? 0,
+        payload?.reason,
+      );
+
+      if (result.transfer) {
+        io.to(result.transfer.roomId).emit('transfer:updated', result.transfer);
+      }
+    });
+
+    socket.on('transfer:ack', (payload) => {
+      const result = store.acknowledgeTransferBytes(
+        socket.id,
+        payload?.transferId ?? '',
+        payload?.confirmedBytes ?? -1,
+      );
+
+      if (result.transfer) {
+        io.to(result.transfer.roomId).emit('transfer:updated', result.transfer);
+      }
+    });
+
+    socket.on('transfer:clear', (payload, callback) => {
+      const result = store.clearTransfer(socket.id, payload?.transferId ?? '');
+      if (!result.ok || !result.roomId) {
+        callback?.({ ok: false, error: result.error ?? 'Could not clear transfer.' });
+        return;
+      }
+
+      io.to(result.roomId).emit('transfer:updated', null);
+      callback?.({ ok: true });
+    });
+
+    socket.on('webrtc:offer', (payload) => {
+      if (!store.authorizeSignaling(socket.id, payload?.targetId, payload?.transferId)) {
+        return;
+      }
+      io.to(payload.targetId).emit('webrtc:offer', {
+        transferId: payload.transferId,
+        fromId: socket.id,
+        sdp: payload.sdp,
+      });
+    });
+
+    socket.on('webrtc:answer', (payload) => {
+      if (!store.authorizeSignaling(socket.id, payload?.targetId, payload?.transferId)) {
+        return;
+      }
+      io.to(payload.targetId).emit('webrtc:answer', {
+        transferId: payload.transferId,
+        fromId: socket.id,
+        sdp: payload.sdp,
+      });
+    });
+
+    socket.on('webrtc:ice-candidate', (payload) => {
+      if (!store.authorizeSignaling(socket.id, payload?.targetId, payload?.transferId)) {
+        return;
+      }
+      io.to(payload.targetId).emit('webrtc:ice-candidate', {
+        transferId: payload.transferId,
+        fromId: socket.id,
+        candidate: payload.candidate,
+      });
+    });
 
     socket.on('disconnect', () => {
       handleLeave(io, store, socket);
@@ -82,12 +199,16 @@ export function registerSocketHandlers(io: TypedServer, store: RoomStore): void 
 }
 
 function handleLeave(io: TypedServer, store: RoomStore, socket: TypedSocket): void {
-  const { roomId, leftParticipant, updatedRoom, closed } = store.leaveRoom(socket.id);
+  const { roomId, leftParticipant, updatedRoom, cancelledTransfer, closed } =
+    store.leaveRoom(socket.id);
   if (!roomId) return;
 
   socket.leave(roomId);
 
   if (!closed && updatedRoom) {
+    if (cancelledTransfer) {
+      io.to(roomId).emit('transfer:updated', cancelledTransfer);
+    }
     if (leftParticipant) {
       socket.to(roomId).emit('participant:left', {
         id: leftParticipant.id,

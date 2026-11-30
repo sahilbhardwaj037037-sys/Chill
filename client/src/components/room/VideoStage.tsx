@@ -11,7 +11,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type { ChatMessage } from '../../../../shared/types/room';
-import type { SelectedMovie } from './FileTransferPlaceholder';
+import type { SelectedMovie } from '../../hooks/useMovieTransfer';
 
 interface VideoStageProps {
   movie: SelectedMovie | null;

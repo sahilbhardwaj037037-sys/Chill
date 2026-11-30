@@ -29,11 +29,45 @@ export interface RoomSummary {
   createdAt: number;
 }
 
+export type TransferStatus =
+  | 'requested'
+  | 'accepted'
+  | 'rejected'
+  | 'transferring'
+  | 'verifying'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
+
+export interface TransferMetadata {
+  fileName: string;
+  fileSizeBytes: number;
+  mimeType: 'video/mp4';
+  chunkSizeBytes: number;
+  totalChunks: number;
+}
+
+export interface ActiveTransferSummary {
+  transferId: string;
+  roomId: string;
+  senderId: string;
+  senderName: string;
+  receiverId: string;
+  receiverName: string;
+  metadata: TransferMetadata;
+  status: TransferStatus;
+  bytesTransferred: number;
+  reason?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface RoomState {
   roomId: string;
   createdAt: number;
   participants: Participant[];
   messages: ChatMessage[];
+  activeTransfer: ActiveTransferSummary | null;
 }
 
 export interface CreateRoomPayload {
@@ -70,12 +104,83 @@ export interface SendMessageResult {
   error?: string;
 }
 
+export interface TransferRequestPayload {
+  receiverId: string;
+  metadata: TransferMetadata;
+}
+
+export interface TransferRequestResult {
+  ok: boolean;
+  transfer?: ActiveTransferSummary;
+  error?: string;
+}
+
+export interface TransferRespondPayload {
+  transferId: string;
+  accepted: boolean;
+  reason?: string;
+}
+
+export interface TransferActionResult {
+  ok: boolean;
+  error?: string;
+}
+
+export interface TransferProgressPayload {
+  transferId: string;
+  status: Extract<TransferStatus, 'transferring' | 'verifying' | 'completed' | 'failed'>;
+  bytesTransferred: number;
+  reason?: string;
+}
+
+export interface TransferAckPayload {
+  transferId: string;
+  confirmedBytes: number;
+}
+
+export interface WebRTCSessionDescriptionPayload {
+  transferId: string;
+  targetId: string;
+  sdp: {
+    type: 'offer' | 'answer';
+    sdp?: string;
+  };
+}
+
+export interface WebRTCIceCandidatePayload {
+  transferId: string;
+  targetId: string;
+  candidate: {
+    candidate?: string;
+    sdpMid?: string | null;
+    sdpMLineIndex?: number | null;
+    usernameFragment?: string | null;
+  };
+}
+
 export interface ServerToClientEvents {
   'room:updated': (room: RoomState) => void;
   'room:closed': (reason: string) => void;
   'chat:message': (message: ChatMessage) => void;
   'participant:joined': (participant: Participant) => void;
   'participant:left': (participant: { id: string; name: string }) => void;
+
+  'transfer:updated': (transfer: ActiveTransferSummary | null) => void;
+  'webrtc:offer': (payload: {
+    transferId: string;
+    fromId: string;
+    sdp: WebRTCSessionDescriptionPayload['sdp'];
+  }) => void;
+  'webrtc:answer': (payload: {
+    transferId: string;
+    fromId: string;
+    sdp: WebRTCSessionDescriptionPayload['sdp'];
+  }) => void;
+  'webrtc:ice-candidate': (payload: {
+    transferId: string;
+    fromId: string;
+    candidate: WebRTCIceCandidatePayload['candidate'];
+  }) => void;
 }
 
 export interface ClientToServerEvents {
@@ -92,4 +197,27 @@ export interface ClientToServerEvents {
     payload: SendMessagePayload,
     callback?: (res: SendMessageResult) => void,
   ) => void;
+
+  'transfer:request': (
+    payload: TransferRequestPayload,
+    callback: (res: TransferRequestResult) => void,
+  ) => void;
+  'transfer:respond': (
+    payload: TransferRespondPayload,
+    callback?: (res: TransferActionResult) => void,
+  ) => void;
+  'transfer:cancel': (
+    payload: { transferId: string; reason?: string },
+    callback?: (res: TransferActionResult) => void,
+  ) => void;
+  'transfer:progress': (payload: TransferProgressPayload) => void;
+  'transfer:ack': (payload: TransferAckPayload) => void;
+  'transfer:clear': (
+    payload: { transferId: string },
+    callback?: (res: TransferActionResult) => void,
+  ) => void;
+
+  'webrtc:offer': (payload: WebRTCSessionDescriptionPayload) => void;
+  'webrtc:answer': (payload: WebRTCSessionDescriptionPayload) => void;
+  'webrtc:ice-candidate': (payload: WebRTCIceCandidatePayload) => void;
 }

@@ -4,18 +4,44 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
 import type {
+  ActiveTransferSummary,
   ChatMessage,
   ConnectionPhase,
   CreateRoomResult,
   JoinRoomResult,
   RoomState,
   SendMessageResult,
+  TransferActionResult,
+  TransferMetadata,
+  TransferProgressPayload,
+  TransferRequestResult,
+  WebRTCIceCandidatePayload,
+  WebRTCSessionDescriptionPayload,
 } from '../../../shared/types/room';
 import { getSocket } from '../services/socket';
+
+export interface WebRTCSignalingCallbacks {
+  onOffer: (payload: {
+    transferId: string;
+    fromId: string;
+    sdp: WebRTCSessionDescriptionPayload['sdp'];
+  }) => void;
+  onAnswer: (payload: {
+    transferId: string;
+    fromId: string;
+    sdp: WebRTCSessionDescriptionPayload['sdp'];
+  }) => void;
+  onIceCandidate: (payload: {
+    transferId: string;
+    fromId: string;
+    candidate: WebRTCIceCandidatePayload['candidate'];
+  }) => void;
+}
 
 interface SocketContextValue {
   phase: ConnectionPhase;
@@ -27,6 +53,40 @@ interface SocketContextValue {
   leaveRoom: () => void;
   sendMessage: (text: string) => Promise<SendMessageResult>;
   reconnect: () => void;
+
+  requestTransfer: (
+    receiverId: string,
+    metadata: TransferMetadata,
+  ) => Promise<TransferRequestResult>;
+  respondToTransfer: (
+    transferId: string,
+    accepted: boolean,
+    reason?: string,
+  ) => Promise<TransferActionResult>;
+  cancelTransfer: (
+    transferId: string,
+    reason?: string,
+  ) => Promise<TransferActionResult>;
+  reportTransferProgress: (payload: TransferProgressPayload) => void;
+  acknowledgeTransferBytes: (transferId: string, confirmedBytes: number) => void;
+  clearTransfer: (transferId: string) => Promise<TransferActionResult>;
+
+  sendOffer: (
+    transferId: string,
+    targetId: string,
+    sdp: RTCSessionDescriptionInit,
+  ) => void;
+  sendAnswer: (
+    transferId: string,
+    targetId: string,
+    sdp: RTCSessionDescriptionInit,
+  ) => void;
+  sendIceCandidate: (
+    transferId: string,
+    targetId: string,
+    candidate: RTCIceCandidateInit,
+  ) => void;
+  registerSignalingCallbacks: (cbs: WebRTCSignalingCallbacks | null) => void;
 }
 
 const SocketContext = createContext<SocketContextValue | null>(null);
@@ -37,6 +97,7 @@ export function SocketProvider({ children }: { children: ReactNode }) {
   const [room, setRoom] = useState<RoomState | null>(null);
   const [participantId, setParticipantId] = useState<string | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
+  const signalingCallbacksRef = useRef<WebRTCSignalingCallbacks | null>(null);
 
   const ensureConnected = useCallback((): Promise<void> => {
     if (socket.connected) {
@@ -112,6 +173,40 @@ export function SocketProvider({ children }: { children: ReactNode }) {
       setLastError(reason);
     };
 
+    const onTransferUpdated = (transfer: ActiveTransferSummary | null) => {
+      setRoom((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          activeTransfer: transfer,
+        };
+      });
+    };
+
+    const onWebRTCOffer = (payload: {
+      transferId: string;
+      fromId: string;
+      sdp: WebRTCSessionDescriptionPayload['sdp'];
+    }) => {
+      signalingCallbacksRef.current?.onOffer(payload);
+    };
+
+    const onWebRTCAnswer = (payload: {
+      transferId: string;
+      fromId: string;
+      sdp: WebRTCSessionDescriptionPayload['sdp'];
+    }) => {
+      signalingCallbacksRef.current?.onAnswer(payload);
+    };
+
+    const onWebRTCIce = (payload: {
+      transferId: string;
+      fromId: string;
+      candidate: WebRTCIceCandidatePayload['candidate'];
+    }) => {
+      signalingCallbacksRef.current?.onIceCandidate(payload);
+    };
+
     socket.on('connect', onConnect);
     socket.on('disconnect', onDisconnect);
     socket.io.on('reconnect_attempt', onReconnectAttempt);
@@ -119,6 +214,10 @@ export function SocketProvider({ children }: { children: ReactNode }) {
     socket.on('room:updated', onRoomUpdated);
     socket.on('chat:message', onChatMessage);
     socket.on('room:closed', onRoomClosed);
+    socket.on('transfer:updated', onTransferUpdated);
+    socket.on('webrtc:offer', onWebRTCOffer);
+    socket.on('webrtc:answer', onWebRTCAnswer);
+    socket.on('webrtc:ice-candidate', onWebRTCIce);
 
     return () => {
       socket.off('connect', onConnect);
@@ -128,6 +227,10 @@ export function SocketProvider({ children }: { children: ReactNode }) {
       socket.off('room:updated', onRoomUpdated);
       socket.off('chat:message', onChatMessage);
       socket.off('room:closed', onRoomClosed);
+      socket.off('transfer:updated', onTransferUpdated);
+      socket.off('webrtc:offer', onWebRTCOffer);
+      socket.off('webrtc:answer', onWebRTCAnswer);
+      socket.off('webrtc:ice-candidate', onWebRTCIce);
     };
   }, [socket]);
 
@@ -203,6 +306,115 @@ export function SocketProvider({ children }: { children: ReactNode }) {
     socket.connect();
   }, [socket]);
 
+  const requestTransfer = useCallback(
+    (receiverId: string, metadata: TransferMetadata): Promise<TransferRequestResult> => {
+      return new Promise((resolve) => {
+        socket.emit('transfer:request', { receiverId, metadata }, (res) => {
+          resolve(res);
+        });
+      });
+    },
+    [socket],
+  );
+
+  const respondToTransfer = useCallback(
+    (
+      transferId: string,
+      accepted: boolean,
+      reason?: string,
+    ): Promise<TransferActionResult> => {
+      return new Promise((resolve) => {
+        socket.emit('transfer:respond', { transferId, accepted, reason }, (res) => {
+          resolve(res ?? { ok: true });
+        });
+      });
+    },
+    [socket],
+  );
+
+  const cancelTransfer = useCallback(
+    (transferId: string, reason?: string): Promise<TransferActionResult> => {
+      return new Promise((resolve) => {
+        socket.emit('transfer:cancel', { transferId, reason }, (res) => {
+          resolve(res ?? { ok: true });
+        });
+      });
+    },
+    [socket],
+  );
+
+  const reportTransferProgress = useCallback(
+    (payload: TransferProgressPayload) => {
+      socket.emit('transfer:progress', payload);
+    },
+    [socket],
+  );
+
+  const acknowledgeTransferBytes = useCallback(
+    (transferId: string, confirmedBytes: number) => {
+      socket.emit('transfer:ack', { transferId, confirmedBytes });
+    },
+    [socket],
+  );
+
+  const clearTransfer = useCallback(
+    (transferId: string): Promise<TransferActionResult> => {
+      return new Promise((resolve) => {
+        socket.emit('transfer:clear', { transferId }, (res) => {
+          resolve(res ?? { ok: true });
+        });
+      });
+    },
+    [socket],
+  );
+
+  const sendOffer = useCallback(
+    (transferId: string, targetId: string, sdp: RTCSessionDescriptionInit) => {
+      if (!sdp.type || (sdp.type !== 'offer' && sdp.type !== 'answer')) return;
+      socket.emit('webrtc:offer', {
+        transferId,
+        targetId,
+        sdp: { type: sdp.type, sdp: sdp.sdp },
+      });
+    },
+    [socket],
+  );
+
+  const sendAnswer = useCallback(
+    (transferId: string, targetId: string, sdp: RTCSessionDescriptionInit) => {
+      if (!sdp.type || (sdp.type !== 'offer' && sdp.type !== 'answer')) return;
+      socket.emit('webrtc:answer', {
+        transferId,
+        targetId,
+        sdp: { type: sdp.type, sdp: sdp.sdp },
+      });
+    },
+    [socket],
+  );
+
+  const sendIceCandidate = useCallback(
+    (transferId: string, targetId: string, candidate: RTCIceCandidateInit) => {
+      socket.emit('webrtc:ice-candidate', {
+        transferId,
+        targetId,
+        candidate: {
+          candidate: candidate.candidate,
+          sdpMid: candidate.sdpMid,
+          sdpMLineIndex: candidate.sdpMLineIndex,
+          usernameFragment: candidate.usernameFragment,
+        },
+      });
+    },
+    [socket],
+  );
+
+  const registerSignalingCallbacks = useCallback(
+    (cbs: WebRTCSignalingCallbacks | null) => {
+      signalingCallbacksRef.current = cbs;
+    },
+    [],
+  );
+
   const value = useMemo<SocketContextValue>(
     () => ({
       phase,
@@ -214,6 +426,16 @@ export function SocketProvider({ children }: { children: ReactNode }) {
       leaveRoom,
       sendMessage,
       reconnect,
+      requestTransfer,
+      respondToTransfer,
+      cancelTransfer,
+      reportTransferProgress,
+      acknowledgeTransferBytes,
+      clearTransfer,
+      sendOffer,
+      sendAnswer,
+      sendIceCandidate,
+      registerSignalingCallbacks,
     }),
     [
       phase,
@@ -225,6 +447,16 @@ export function SocketProvider({ children }: { children: ReactNode }) {
       leaveRoom,
       sendMessage,
       reconnect,
+      requestTransfer,
+      respondToTransfer,
+      cancelTransfer,
+      reportTransferProgress,
+      acknowledgeTransferBytes,
+      clearTransfer,
+      sendOffer,
+      sendAnswer,
+      sendIceCandidate,
+      registerSignalingCallbacks,
     ],
   );
 

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ChevronUp,
   Crown,
+  Film,
   LogOut,
   MessageSquare,
   Share2,
@@ -11,10 +12,7 @@ import {
 import { useNavigate, useParams } from 'react-router-dom';
 import type { ChatMessage } from '../../../shared/types/room';
 import { ChatPanel } from '../components/room/ChatPanel';
-import {
-  FileTransferPlaceholder,
-  type SelectedMovie,
-} from '../components/room/FileTransferPlaceholder';
+import { MovieTransferPanel } from '../components/room/MovieTransferPanel';
 import { ParticipantsList } from '../components/room/ParticipantsList';
 import { ShareRoomDialog } from '../components/room/ShareRoomDialog';
 import { VideoStage } from '../components/room/VideoStage';
@@ -22,6 +20,7 @@ import { BrandLogo } from '../components/ui/BrandLogo';
 import { StatusBanner } from '../components/ui/StatusBanner';
 import { ThemeToggle } from '../components/ui/ThemeToggle';
 import { useSocket } from '../context/SocketContext';
+import type { SelectedMovie } from '../hooks/useMovieTransfer';
 
 export function WatchRoomPage() {
   const { roomId } = useParams<{ roomId: string }>();
@@ -304,6 +303,17 @@ export function WatchRoomPage() {
                   </p>
                 </div>
 
+                {!portraitChatCollapsed && !room.activeTransfer && (
+                  <button
+                    type="button"
+                    onClick={() => setPortraitChatCollapsed(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
+                  >
+                    <Film className="h-3.5 w-3.5 text-[var(--accent)]" aria-hidden="true" />
+                    <span>{selectedMovie ? 'Movie' : 'Select MP4'}</span>
+                  </button>
+                )}
+
                 {portraitChatCollapsed && (
                   <button
                     type="button"
@@ -317,19 +327,34 @@ export function WatchRoomPage() {
                 )}
               </div>
 
-              {/* Scrollable lower info area when chat is collapsed on mobile, or always on desktop */}
+              {/* Scrollable lower info area when chat is collapsed or transfer active on mobile, or always on desktop */}
               <div
                 className={
                   portraitChatCollapsed
                     ? 'flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-3 lg:px-0 lg:py-0 lg:overflow-visible'
-                    : 'hidden lg:block'
+                    : room.activeTransfer
+                      ? 'shrink-0 px-3 py-2 lg:px-0 lg:py-0'
+                      : 'hidden lg:block'
                 }
               >
-                <FileTransferPlaceholder
-                  isHost={isHost}
+                <MovieTransferPanel
+                  participants={room.participants}
+                  currentParticipantId={participantId}
                   selectedMovie={selectedMovie}
                   onSelectMovie={setSelectedMovie}
+                  compact={!portraitChatCollapsed && Boolean(room.activeTransfer)}
                 />
+
+                {!portraitChatCollapsed && !room.activeTransfer && (
+                  <button
+                    type="button"
+                    onClick={() => setPortraitChatCollapsed(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
+                  >
+                    <Film className="h-3.5 w-3.5 text-[var(--accent)]" aria-hidden="true" />
+                    <span>{selectedMovie ? 'Movie' : 'Select MP4'}</span>
+                  </button>
+                )}
 
                 {portraitChatCollapsed && (
                   <div className="lg:hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
