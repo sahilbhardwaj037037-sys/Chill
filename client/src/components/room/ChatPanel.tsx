@@ -58,7 +58,7 @@ export function ChatPanel({
       aria-label={title}
       className="flex h-full min-h-0 flex-col bg-[var(--bg-surface)]"
     >
-      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3 shrink-0">
+      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3.5 py-2 lg:px-4 lg:py-3 shrink-0">
         <div className="flex items-center gap-2">
           <MessageSquare className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
           <h2 className="text-sm font-semibold text-[var(--text-primary)]">{title}</h2>
@@ -79,7 +79,7 @@ export function ChatPanel({
 
       <div
         ref={listRef}
-        className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3"
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3.5 py-2.5 lg:px-4 lg:py-3 space-y-2.5 lg:space-y-3"
       >
         {messages.length === 0 ? (
           <div className="flex h-full min-h-[120px] flex-col items-center justify-center text-center px-4">

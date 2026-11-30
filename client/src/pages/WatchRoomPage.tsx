@@ -38,6 +38,7 @@ export function WatchRoomPage() {
   const stageWrapperRef = useRef<HTMLDivElement>(null);
 
   const [selectedMovie, setSelectedMovie] = useState<SelectedMovie | null>(null);
+  const [playTrigger, setPlayTrigger] = useState(0);
   const [shareOpen, setShareOpen] = useState(false);
   const [desktopTab, setDesktopTab] = useState<'chat' | 'people'>('chat');
 
@@ -182,7 +183,7 @@ export function WatchRoomPage() {
       {/* Top Bar (hidden in fullscreen/landscape theater mode) */}
       {!isFullscreen && (
         <header className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/90 backdrop-blur-md">
-          <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-2 px-3 py-2.5 sm:px-5">
+          <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-2 px-3 py-2 lg:py-2.5 sm:px-5">
             <div className="flex items-center gap-3 min-w-0">
               <BrandLogo size="sm" asLink={false} />
 
@@ -259,29 +260,34 @@ export function WatchRoomPage() {
                 setUnreadWhileDrawerClosed(0);
               }}
               unreadCount={unreadWhileDrawerClosed}
+              playTrigger={playTrigger}
             />
           </div>
 
           {!isFullscreen && (
             <>
-              {/* Connection & Room Status Banners */}
-              <div className="shrink-0 px-3 pt-2.5 lg:px-0 lg:pt-0 space-y-2">
-                {phase === 'reconnecting' && <StatusBanner kind="reconnecting" />}
-                {phase === 'connection_lost' && (
-                  <StatusBanner
-                    kind="connection_lost"
-                    message={lastError ?? undefined}
-                    onRetry={reconnect}
-                  />
-                )}
-                {waitingForPeer && phase === 'connected' && (
-                  <StatusBanner
-                    kind="waiting_for_peer"
-                    onRetry={() => setShareOpen(true)}
-                    actionLabel="Share Invite"
-                  />
-                )}
-              </div>
+              {/* Connection & Room Status Banners (compact on mobile; hide waiting banner when transfer active) */}
+              {(phase === 'reconnecting' ||
+                phase === 'connection_lost' ||
+                (waitingForPeer && phase === 'connected' && !room.activeTransfer)) && (
+                <div className="shrink-0 px-3 pt-2 lg:px-0 lg:pt-0 space-y-2">
+                  {phase === 'reconnecting' && <StatusBanner kind="reconnecting" />}
+                  {phase === 'connection_lost' && (
+                    <StatusBanner
+                      kind="connection_lost"
+                      message={lastError ?? undefined}
+                      onRetry={reconnect}
+                    />
+                  )}
+                  {waitingForPeer && phase === 'connected' && !room.activeTransfer && (
+                    <StatusBanner
+                      kind="waiting_for_peer"
+                      onRetry={() => setShareOpen(true)}
+                      actionLabel="Share Invite"
+                    />
+                  )}
+                </div>
+              )}
 
               {/* Mobile Portrait Room Summary + Collapse Chat Bar (YouTube Live UX) */}
               <div className="shrink-0 flex lg:hidden items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border-subtle)]">
@@ -331,9 +337,9 @@ export function WatchRoomPage() {
               <div
                 className={
                   portraitChatCollapsed
-                    ? 'flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-3 lg:px-0 lg:py-0 lg:overflow-visible'
+                    ? 'flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-3 lg:px-0 lg:py-0 lg:overflow-visible'
                     : room.activeTransfer
-                      ? 'shrink-0 px-3 py-2 lg:px-0 lg:py-0'
+                      ? 'shrink-0 px-3 py-1.5 lg:px-0 lg:py-0'
                       : 'hidden lg:block'
                 }
               >
@@ -342,19 +348,9 @@ export function WatchRoomPage() {
                   currentParticipantId={participantId}
                   selectedMovie={selectedMovie}
                   onSelectMovie={setSelectedMovie}
+                  onPlayMovie={() => setPlayTrigger((n) => n + 1)}
                   compact={!portraitChatCollapsed && Boolean(room.activeTransfer)}
                 />
-
-                {!portraitChatCollapsed && !room.activeTransfer && (
-                  <button
-                    type="button"
-                    onClick={() => setPortraitChatCollapsed(true)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
-                  >
-                    <Film className="h-3.5 w-3.5 text-[var(--accent)]" aria-hidden="true" />
-                    <span>{selectedMovie ? 'Movie' : 'Select MP4'}</span>
-                  </button>
-                )}
 
                 {portraitChatCollapsed && (
                   <div className="lg:hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">

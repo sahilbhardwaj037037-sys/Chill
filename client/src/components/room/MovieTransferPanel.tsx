@@ -5,6 +5,7 @@ import {
   FileVideo,
   HardDrive,
   Loader2,
+  Play,
   Send,
   ShieldCheck,
   Trash2,
@@ -22,6 +23,7 @@ interface MovieTransferPanelProps {
   currentParticipantId: string | null;
   selectedMovie: SelectedMovie | null;
   onSelectMovie: (movie: SelectedMovie | null) => void;
+  onPlayMovie?: () => void;
   compact?: boolean;
 }
 
@@ -54,6 +56,7 @@ export function MovieTransferPanel({
   currentParticipantId,
   selectedMovie,
   onSelectMovie,
+  onPlayMovie,
   compact = false,
 }: MovieTransferPanelProps) {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -136,12 +139,148 @@ export function MovieTransferPanel({
   const progressPct =
     activeTransfer?.status === 'completed' ? 100 : Math.min(99, rawPct);
 
+  const mobileStatusText = activeTransfer
+    ? activeTransfer.status === 'requested'
+      ? isReceiver
+        ? `Incoming from ${activeTransfer.senderName}`
+        : `Waiting for ${activeTransfer.receiverName}…`
+      : activeTransfer.status === 'accepted' || activeTransfer.status === 'transferring'
+        ? isSender
+          ? `Sharing video… ${progressPct}%`
+          : isReceiver
+            ? `Receiving video… ${progressPct}%`
+            : `Transferring… ${progressPct}%`
+        : activeTransfer.status === 'verifying'
+          ? 'Preparing video…'
+          : activeTransfer.status === 'completed'
+            ? 'Verified & Ready'
+            : activeTransfer.status === 'rejected'
+              ? (activeTransfer.reason ?? 'Transfer declined')
+              : activeTransfer.status === 'cancelled'
+                ? (activeTransfer.reason ?? 'Transfer cancelled')
+                : (activeTransfer.reason ?? 'Transfer failed')
+    : '';
+
   return (
-    <div
-      className={`rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] space-y-3.5 ${
-        compact ? 'p-3.5' : 'p-4 sm:p-5'
-      }`}
-    >
+    <>
+      {/* Compact Mobile Transfer Bar (< lg) */}
+      {compact && activeTransfer && (
+        <div className="lg:hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                {activeTransfer.metadata.fileName}
+              </p>
+              <p
+                className={`truncate text-[11px] ${
+                  activeTransfer.status === 'completed'
+                    ? 'text-emerald-500 font-medium'
+                    : activeTransfer.status === 'failed' || activeTransfer.status === 'rejected'
+                      ? 'text-red-500'
+                      : 'text-[var(--text-secondary)]'
+                }`}
+              >
+                {mobileStatusText}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {isReceiver && activeTransfer.status === 'requested' && (
+                <>
+                  <button
+                    type="button"
+                    disabled={!opfsCapability.supported}
+                    onClick={() => void acceptIncomingTransfer(activeTransfer)}
+                    className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-40 cursor-pointer"
+                  >
+                    Accept
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void rejectIncomingTransfer(activeTransfer)}
+                    className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] cursor-pointer"
+                  >
+                    Reject
+                  </button>
+                </>
+              )}
+
+              {(isSender || isReceiver) && isTransferActive && (
+                <button
+                  type="button"
+                  onClick={() => void cancelActiveTransfer(activeTransfer.transferId)}
+                  aria-label="Cancel transfer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/10 px-2 py-1 text-[11px] font-semibold text-red-500 cursor-pointer"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                  <span>Cancel</span>
+                </button>
+              )}
+
+              {activeTransfer.status === 'completed' && selectedMovie && onPlayMovie && (
+                <button
+                  type="button"
+                  onClick={onPlayMovie}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent-text)] cursor-pointer"
+                >
+                  <Play className="h-3 w-3" aria-hidden="true" />
+                  <span>Play</span>
+                </button>
+              )}
+
+              {(isSender || isReceiver) && !isTransferActive && (
+                <button
+                  type="button"
+                  onClick={() => void dismissFinishedTransfer(activeTransfer.transferId)}
+                  aria-label="Dismiss transfer"
+                  className="rounded-lg p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {(activeTransfer.status === 'accepted' ||
+            activeTransfer.status === 'transferring' ||
+            activeTransfer.status === 'verifying') && (
+            <div
+              role="progressbar"
+              aria-valuenow={progressPct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-label="Movie transfer progress"
+              className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]"
+            >
+              <div
+                className="h-full bg-[var(--accent)] transition-all duration-150"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+          )}
+
+          {isReceiver &&
+            activeTransfer.status === 'requested' &&
+            !opfsCapability.supported && (
+              <p role="alert" className="text-[11px] text-amber-500">
+                {opfsCapability.reason}
+              </p>
+            )}
+
+          {localError && (
+            <p role="alert" className="text-[11px] font-medium text-red-500">
+              {localError}
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* Full Panel (Desktop always, Mobile when expanded via Select MP4) */}
+      <div
+        className={`${compact ? 'hidden lg:block' : 'block'} rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] space-y-3.5 ${
+          compact ? 'p-3.5' : 'p-4 sm:p-5'
+        }`}
+      >
       <input
         ref={inputRef}
         type="file"
@@ -279,8 +418,16 @@ export function MovieTransferPanel({
                 {formatBytes(activeTransfer.metadata.fileSizeBytes)} •{' '}
                 {activeTransfer.status === 'requested' && 'Waiting for receiver approval'}
                 {activeTransfer.status === 'accepted' && 'Connecting peer-to-peer…'}
-                {activeTransfer.status === 'transferring' &&
-                  `${progressPct}% • ${formatSpeed(metrics.bytesPerSecond)} • ${formatEta(metrics.etaSeconds)}`}
+                {activeTransfer.status === 'transferring' && (
+                  <>
+                    <span className="lg:hidden">
+                      {isSender ? `Sharing video… ${progressPct}%` : isReceiver ? `Receiving video… ${progressPct}%` : `${progressPct}%`}
+                    </span>
+                    <span className="hidden lg:inline">
+                      {`${progressPct}% • ${formatSpeed(metrics.bytesPerSecond)} • ${formatEta(metrics.etaSeconds)}`}
+                    </span>
+                  </>
+                )}
                 {activeTransfer.status === 'verifying' && 'Verifying file integrity…'}
                 {activeTransfer.status === 'completed' && 'Transfer complete & verified'}
                 {activeTransfer.status === 'rejected' &&
@@ -393,7 +540,8 @@ export function MovieTransferPanel({
                 {activeTransfer.status === 'verifying' && (
                   <span className="inline-flex items-center gap-1 text-[var(--text-secondary)]">
                     <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                    <span>Verifying CRC32</span>
+                    <span className="lg:hidden">Preparing video…</span>
+                    <span className="hidden lg:inline">Verifying CRC32</span>
                   </span>
                 )}
                 {activeTransfer.status === 'completed' && (
@@ -414,11 +562,12 @@ export function MovieTransferPanel({
         </div>
       )}
 
-      {/* Stage 2B sync notice */}
-      <p className="text-[11px] text-[var(--text-muted)]">
+      {/* Stage 2B sync notice (desktop only) */}
+      <p className="hidden lg:block text-[11px] text-[var(--text-muted)]">
         Direct P2P WebRTC DataChannel transfer (server never stores your movie).
         Synchronized play/pause/seek will be added in Stage 2B.
       </p>
-    </div>
+      </div>
+    </>
   );
 }

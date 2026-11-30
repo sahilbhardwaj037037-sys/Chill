@@ -22,6 +22,7 @@ interface VideoStageProps {
   onToggleFloatingChat: () => void;
   onOpenChatDrawer?: () => void;
   unreadCount?: number;
+  playTrigger?: number;
 }
 
 function formatDuration(seconds: number): string {
@@ -44,6 +45,7 @@ export function VideoStage({
   onToggleFloatingChat,
   onOpenChatDrawer,
   unreadCount = 0,
+  playTrigger = 0,
 }: VideoStageProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const hideTimerRef = useRef<number | null>(null);
@@ -61,6 +63,13 @@ export function VideoStage({
     setDuration(0);
     setDecodeError(null);
   }, [movie?.objectUrl]);
+
+  useEffect(() => {
+    if (!playTrigger || !movie || !videoRef.current) return;
+    void videoRef.current.play().catch(() => {
+      setDecodeError('Playback was blocked or the MP4 codec is unsupported.');
+    });
+  }, [playTrigger, movie]);
 
   const scheduleHideControls = () => {
     if (hideTimerRef.current) {
