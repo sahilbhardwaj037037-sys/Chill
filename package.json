@@ -1,0 +1,14 @@
+{
+  "name": "chill-watch-party",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Chill — Free, private watch-party web application",
+  "scripts": {
+    "dev": "concurrently -n server,client -c magenta,cyan \"npm --prefix server run dev\" \"npm --prefix client run dev\"",
+    "build": "npm --prefix server run build && npm --prefix client run build",
+    "typecheck": "npm --prefix server run typecheck && npm --prefix client run typecheck"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}

@@ -1,0 +1,240 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
+import type {
+  ChatMessage,
+  ConnectionPhase,
+  CreateRoomResult,
+  JoinRoomResult,
+  RoomState,
+  SendMessageResult,
+} from '../../../shared/types/room';
+import { getSocket } from '../services/socket';
+
+interface SocketContextValue {
+  phase: ConnectionPhase;
+  room: RoomState | null;
+  participantId: string | null;
+  lastError: string | null;
+  createRoom: (hostName: string) => Promise<CreateRoomResult>;
+  joinRoom: (roomId: string, name: string) => Promise<JoinRoomResult>;
+  leaveRoom: () => void;
+  sendMessage: (text: string) => Promise<SendMessageResult>;
+  reconnect: () => void;
+}
+
+const SocketContext = createContext<SocketContextValue | null>(null);
+
+export function SocketProvider({ children }: { children: ReactNode }) {
+  const socket = useMemo(() => getSocket(), []);
+  const [phase, setPhase] = useState<ConnectionPhase>('idle');
+  const [room, setRoom] = useState<RoomState | null>(null);
+  const [participantId, setParticipantId] = useState<string | null>(null);
+  const [lastError, setLastError] = useState<string | null>(null);
+
+  const ensureConnected = useCallback((): Promise<void> => {
+    if (socket.connected) {
+      setPhase('connected');
+      return Promise.resolve();
+    }
+
+    setPhase('connecting');
+    setLastError(null);
+
+    return new Promise((resolve, reject) => {
+      const onConnect = () => {
+        cleanup();
+        setPhase('connected');
+        resolve();
+      };
+
+      const onError = (err: Error) => {
+        cleanup();
+        setPhase('connection_lost');
+        setLastError(err.message || 'Unable to connect to Chill server.');
+        reject(err);
+      };
+
+      const cleanup = () => {
+        socket.off('connect', onConnect);
+        socket.off('connect_error', onError);
+      };
+
+      socket.once('connect', onConnect);
+      socket.once('connect_error', onError);
+      socket.connect();
+    });
+  }, [socket]);
+
+  useEffect(() => {
+    const onConnect = () => {
+      setPhase('connected');
+      setLastError(null);
+    };
+
+    const onDisconnect = () => {
+      setPhase('reconnecting');
+    };
+
+    const onReconnectAttempt = () => {
+      setPhase('reconnecting');
+    };
+
+    const onReconnectFailed = () => {
+      setPhase('connection_lost');
+      setLastError('Connection lost. Please check your network and retry.');
+    };
+
+    const onRoomUpdated = (updated: RoomState) => {
+      setRoom(updated);
+    };
+
+    const onChatMessage = (message: ChatMessage) => {
+      setRoom((prev) => {
+        if (!prev || prev.roomId !== message.roomId) return prev;
+        if (prev.messages.some((m) => m.id === message.id)) return prev;
+        return {
+          ...prev,
+          messages: [...prev.messages, message],
+        };
+      });
+    };
+
+    const onRoomClosed = (reason: string) => {
+      setRoom(null);
+      setParticipantId(null);
+      setLastError(reason);
+    };
+
+    socket.on('connect', onConnect);
+    socket.on('disconnect', onDisconnect);
+    socket.io.on('reconnect_attempt', onReconnectAttempt);
+    socket.io.on('reconnect_failed', onReconnectFailed);
+    socket.on('room:updated', onRoomUpdated);
+    socket.on('chat:message', onChatMessage);
+    socket.on('room:closed', onRoomClosed);
+
+    return () => {
+      socket.off('connect', onConnect);
+      socket.off('disconnect', onDisconnect);
+      socket.io.off('reconnect_attempt', onReconnectAttempt);
+      socket.io.off('reconnect_failed', onReconnectFailed);
+      socket.off('room:updated', onRoomUpdated);
+      socket.off('chat:message', onChatMessage);
+      socket.off('room:closed', onRoomClosed);
+    };
+  }, [socket]);
+
+  const createRoom = useCallback(
+    async (hostName: string): Promise<CreateRoomResult> => {
+      try {
+        await ensureConnected();
+      } catch {
+        return { ok: false, error: 'Unable to reach the Chill server.' };
+      }
+
+      return new Promise((resolve) => {
+        socket.emit('room:create', { hostName }, (res) => {
+          if (res.ok && res.room && res.participantId) {
+            setRoom(res.room);
+            setParticipantId(res.participantId);
+            setLastError(null);
+          }
+          resolve(res);
+        });
+      });
+    },
+    [ensureConnected, socket],
+  );
+
+  const joinRoom = useCallback(
+    async (roomId: string, name: string): Promise<JoinRoomResult> => {
+      try {
+        await ensureConnected();
+      } catch {
+        return { ok: false, error: 'Unable to reach the Chill server.' };
+      }
+
+      return new Promise((resolve) => {
+        socket.emit('room:join', { roomId, name }, (res) => {
+          if (res.ok && res.room && res.participantId) {
+            setRoom(res.room);
+            setParticipantId(res.participantId);
+            setLastError(null);
+          }
+          resolve(res);
+        });
+      });
+    },
+    [ensureConnected, socket],
+  );
+
+  const leaveRoom = useCallback(() => {
+    if (room) {
+      socket.emit('room:leave', { roomId: room.roomId });
+    }
+    setRoom(null);
+    setParticipantId(null);
+  }, [room, socket]);
+
+  const sendMessage = useCallback(
+    (text: string): Promise<SendMessageResult> => {
+      if (!room) {
+        return Promise.resolve({ ok: false, error: 'Not in a room.' });
+      }
+      return new Promise((resolve) => {
+        socket.emit('chat:send', { roomId: room.roomId, text }, (res) => {
+          resolve(res ?? { ok: true });
+        });
+      });
+    },
+    [room, socket],
+  );
+
+  const reconnect = useCallback(() => {
+    setPhase('connecting');
+    setLastError(null);
+    socket.connect();
+  }, [socket]);
+
+  const value = useMemo<SocketContextValue>(
+    () => ({
+      phase,
+      room,
+      participantId,
+      lastError,
+      createRoom,
+      joinRoom,
+      leaveRoom,
+      sendMessage,
+      reconnect,
+    }),
+    [
+      phase,
+      room,
+      participantId,
+      lastError,
+      createRoom,
+      joinRoom,
+      leaveRoom,
+      sendMessage,
+      reconnect,
+    ],
+  );
+
+  return <SocketContext.Provider value={value}>{children}</SocketContext.Provider>;
+}
+
+export function useSocket(): SocketContextValue {
+  const ctx = useContext(SocketContext);
+  if (!ctx) {
+    throw new Error('useSocket must be used within a SocketProvider');
+  }
+  return ctx;
+}

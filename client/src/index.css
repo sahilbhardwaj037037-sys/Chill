@@ -1,0 +1,122 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+
+  --bg-canvas: light-dark(#f3f6fa, #0b0b0f);
+  --bg-surface: light-dark(#ffffff, #14141a);
+  --bg-elevated: light-dark(#e9eff6, #1c1c25);
+  --bg-subtle: light-dark(#dde6f0, #23232f);
+
+  --text-primary: light-dark(#0f172a, #f5f5f7);
+  --text-secondary: light-dark(#475569, #a1a1b0);
+  --text-muted: light-dark(#64748b, #6e6e80);
+
+  --accent: light-dark(#0073e6, #e50914);
+  --accent-hover: light-dark(#0062c4, #f6121d);
+  --accent-secondary: light-dark(#00a8e1, #b20710);
+  --accent-soft: light-dark(rgba(0, 115, 230, 0.1), rgba(229, 9, 20, 0.15));
+  --accent-glow: light-dark(rgba(0, 115, 230, 0.22), rgba(229, 9, 20, 0.28));
+  --accent-text: #ffffff;
+
+  --border-subtle: light-dark(rgba(15, 23, 42, 0.09), rgba(255, 255, 255, 0.08));
+  --border-strong: light-dark(rgba(15, 23, 42, 0.18), rgba(255, 255, 255, 0.16));
+
+  --hero-gradient: light-dark(
+    radial-gradient(ellipse 80% 55% at 50% -10%, rgba(0, 168, 225, 0.16), transparent 70%),
+    radial-gradient(ellipse 80% 55% at 50% -10%, rgba(229, 9, 20, 0.18), transparent 70%)
+  );
+
+  --scrollbar-track: light-dark(#e9eff6, #14141a);
+  --scrollbar-thumb: light-dark(#94a3b8, #3f3f4e);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  accent-color: var(--accent);
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+}
+
+html,
+body {
+  min-height: 100%;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family:
+    'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu,
+    Cantarell, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Native <dialog> scroll containment (modern-web-guidance) */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background-color: rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(4px);
+}
+
+/* Accessible focus indicators */
+:where(a:any-link, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Visually hidden utility for screen readers */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* Minimum touch target on coarse pointers */
+@media (pointer: coarse) {
+  button,
+  [role="button"] {
+    min-block-size: 40px;
+  }
+}
+
+@keyframes floatFade {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  12% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  82% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+
+.animate-float-message {
+  animation: floatFade 4.5s ease forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-float-message {
+    animation: none;
+  }
+}
