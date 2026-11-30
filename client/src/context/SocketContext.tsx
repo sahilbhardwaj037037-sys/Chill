@@ -14,6 +14,9 @@ import type {
   ConnectionPhase,
   CreateRoomResult,
   JoinRoomResult,
+  PlaybackCommandPayload,
+  PlaybackCommandResult,
+  RoomPlaybackState,
   RoomState,
   SendMessageResult,
   TransferActionResult,
@@ -71,6 +74,10 @@ interface SocketContextValue {
   acknowledgeTransferBytes: (transferId: string, confirmedBytes: number) => void;
   clearTransfer: (transferId: string) => Promise<TransferActionResult>;
 
+  clockOffsetMs: number;
+  sendPlaybackCommand: (payload: PlaybackCommandPayload) => Promise<PlaybackCommandResult>;
+  requestPlaybackSync: () => void;
+
   sendOffer: (
     transferId: string,
     targetId: string,
@@ -97,6 +104,7 @@ export function SocketProvider({ children }: { children: ReactNode }) {
   const [room, setRoom] = useState<RoomState | null>(null);
   const [participantId, setParticipantId] = useState<string | null>(null);
   const [lastError, setLastError] = useState<string | null>(null);
+  const [clockOffsetMs, setClockOffsetMs] = useState<number>(0);
   const signalingCallbacksRef = useRef<WebRTCSignalingCallbacks | null>(null);
 
   const ensureConnected = useCallback((): Promise<void> => {
@@ -134,9 +142,29 @@ export function SocketProvider({ children }: { children: ReactNode }) {
   }, [socket]);
 
   useEffect(() => {
+    const syncClockAndPlayback = () => {
+      const t0 = Date.now();
+      socket.emit('playback:ping', ({ serverNow }) => {
+        const rtt = Date.now() - t0;
+        const estimatedServerAtRecv = serverNow + rtt / 2;
+        setClockOffsetMs(estimatedServerAtRecv - Date.now());
+      });
+      socket.emit('playback:sync-request', (res) => {
+        if (!res) return;
+        const estimatedOffset = res.serverNow - Date.now();
+        setClockOffsetMs((prev) => (prev === 0 ? estimatedOffset : prev));
+        setRoom((prev) => {
+          if (!prev || !res.playback) return prev;
+          if (prev.playback && res.playback.seq < prev.playback.seq) return prev;
+          return { ...prev, playback: res.playback };
+        });
+      });
+    };
+
     const onConnect = () => {
       setPhase('connected');
       setLastError(null);
+      syncClockAndPlayback();
     };
 
     const onDisconnect = () => {
@@ -183,6 +211,24 @@ export function SocketProvider({ children }: { children: ReactNode }) {
       });
     };
 
+    const onPlaybackState = ({
+      playback,
+      serverNow,
+    }: {
+      playback: RoomPlaybackState;
+      serverNow: number;
+    }) => {
+      setClockOffsetMs(serverNow - Date.now());
+      setRoom((prev) => {
+        if (!prev) return prev;
+        if (prev.playback && playback.seq < prev.playback.seq) return prev;
+        return {
+          ...prev,
+          playback,
+        };
+      });
+    };
+
     const onWebRTCOffer = (payload: {
       transferId: string;
       fromId: string;
@@ -215,6 +261,7 @@ export function SocketProvider({ children }: { children: ReactNode }) {
     socket.on('chat:message', onChatMessage);
     socket.on('room:closed', onRoomClosed);
     socket.on('transfer:updated', onTransferUpdated);
+    socket.on('playback:state', onPlaybackState);
     socket.on('webrtc:offer', onWebRTCOffer);
     socket.on('webrtc:answer', onWebRTCAnswer);
     socket.on('webrtc:ice-candidate', onWebRTCIce);
@@ -228,6 +275,7 @@ export function SocketProvider({ children }: { children: ReactNode }) {
       socket.off('chat:message', onChatMessage);
       socket.off('room:closed', onRoomClosed);
       socket.off('transfer:updated', onTransferUpdated);
+      socket.off('playback:state', onPlaybackState);
       socket.off('webrtc:offer', onWebRTCOffer);
       socket.off('webrtc:answer', onWebRTCAnswer);
       socket.off('webrtc:ice-candidate', onWebRTCIce);
@@ -368,6 +416,29 @@ export function SocketProvider({ children }: { children: ReactNode }) {
     [socket],
   );
 
+  const sendPlaybackCommand = useCallback(
+    (payload: PlaybackCommandPayload): Promise<PlaybackCommandResult> => {
+      return new Promise((resolve) => {
+        socket.emit('playback:command', payload, (res) => {
+          resolve(res ?? { ok: true });
+        });
+      });
+    },
+    [socket],
+  );
+
+  const requestPlaybackSync = useCallback(() => {
+    socket.emit('playback:sync-request', (res) => {
+      if (!res) return;
+      setClockOffsetMs(res.serverNow - Date.now());
+      setRoom((prev) => {
+        if (!prev || !res.playback) return prev;
+        if (prev.playback && res.playback.seq < prev.playback.seq) return prev;
+        return { ...prev, playback: res.playback };
+      });
+    });
+  }, [socket]);
+
   const sendOffer = useCallback(
     (transferId: string, targetId: string, sdp: RTCSessionDescriptionInit) => {
       if (!sdp.type || (sdp.type !== 'offer' && sdp.type !== 'answer')) return;
@@ -432,6 +503,9 @@ export function SocketProvider({ children }: { children: ReactNode }) {
       reportTransferProgress,
       acknowledgeTransferBytes,
       clearTransfer,
+      clockOffsetMs,
+      sendPlaybackCommand,
+      requestPlaybackSync,
       sendOffer,
       sendAnswer,
       sendIceCandidate,
@@ -453,6 +527,9 @@ export function SocketProvider({ children }: { children: ReactNode }) {
       reportTransferProgress,
       acknowledgeTransferBytes,
       clearTransfer,
+      clockOffsetMs,
+      sendPlaybackCommand,
+      requestPlaybackSync,
       sendOffer,
       sendAnswer,
       sendIceCandidate,

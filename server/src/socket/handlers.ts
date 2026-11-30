@@ -159,6 +159,30 @@ export function registerSocketHandlers(io: TypedServer, store: RoomStore): void 
       callback?.({ ok: true });
     });
 
+    // Stage 2B: Synchronized playback coordination (metadata/timestamps only; zero video bytes)
+    socket.on('playback:command', (payload, callback) => {
+      const result = store.applyPlaybackCommand(socket.id, payload);
+      if (!result.playback || !result.roomId) {
+        callback?.({ ok: false, error: result.error ?? 'Playback command rejected.' });
+        return;
+      }
+
+      io.to(result.roomId).emit('playback:state', {
+        playback: result.playback,
+        serverNow: result.serverNow,
+      });
+      callback?.({ ok: true, playback: result.playback });
+    });
+
+    socket.on('playback:ping', (callback) => {
+      callback({ serverNow: Date.now() });
+    });
+
+    socket.on('playback:sync-request', (callback) => {
+      const state = store.getPlaybackState(socket.id);
+      callback?.(state);
+    });
+
     socket.on('webrtc:offer', (payload) => {
       if (!store.authorizeSignaling(socket.id, payload?.targetId, payload?.transferId)) {
         return;

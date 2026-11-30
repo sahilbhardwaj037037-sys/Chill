@@ -3,6 +3,8 @@ import type {
   ActiveTransferSummary,
   ChatMessage,
   Participant,
+  PlaybackCommandPayload,
+  RoomPlaybackState,
   RoomState,
   RoomSummary,
   TransferMetadata,
@@ -24,6 +26,7 @@ interface InternalRoom {
   participants: Map<string, Participant>;
   messages: ChatMessage[];
   activeTransfer: ActiveTransferSummary | null;
+  playback: RoomPlaybackState | null;
 }
 
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -72,6 +75,7 @@ export class RoomStore {
       ),
       messages: [...room.messages],
       activeTransfer: room.activeTransfer ? { ...room.activeTransfer } : null,
+      playback: room.playback ? { ...room.playback } : null,
     };
   }
 
@@ -118,6 +122,7 @@ export class RoomStore {
       participants: new Map([[socketId, host]]),
       messages: [],
       activeTransfer: null,
+      playback: null,
     };
 
     this.rooms.set(roomId, room);
@@ -558,6 +563,80 @@ export class RoomStore {
       (transfer.receiverId === fromId && transfer.senderId === targetId);
 
     return validPair;
+  }
+
+  public applyPlaybackCommand(
+    actorId: string,
+    payload: PlaybackCommandPayload,
+  ): { roomId?: string; playback?: RoomPlaybackState; serverNow: number; error?: string } {
+    const serverNow = Date.now();
+    const roomId = this.socketToRoom.get(actorId);
+    if (!roomId) {
+      return { serverNow, error: 'You are not in an active room.' };
+    }
+
+    const room = this.rooms.get(roomId);
+    const actor = room?.participants.get(actorId);
+    if (!room || !actor) {
+      return { serverNow, error: 'Unauthorized room participant.' };
+    }
+
+    const mediaId = typeof payload?.mediaId === 'string' ? payload.mediaId.trim().slice(0, 240) : '';
+    const mediaName = this.sanitizeFileName(payload?.mediaName ?? '');
+    const action = payload?.action;
+    const positionSeconds = payload?.positionSeconds;
+
+    if (!mediaId) {
+      return { serverNow, error: 'Invalid media identifier.' };
+    }
+    if (action !== 'play' && action !== 'pause' && action !== 'seek') {
+      return { serverNow, error: 'Invalid playback action.' };
+    }
+    if (
+      typeof positionSeconds !== 'number' ||
+      !Number.isFinite(positionSeconds) ||
+      positionSeconds < 0 ||
+      positionSeconds > 86_400
+    ) {
+      return { serverNow, error: 'Invalid playback position.' };
+    }
+
+    const prev = room.playback;
+    const nextIsPlaying =
+      action === 'play'
+        ? true
+        : action === 'pause'
+          ? false
+          : prev && prev.mediaId === mediaId
+            ? prev.isPlaying
+            : false;
+
+    const playback: RoomPlaybackState = {
+      mediaId,
+      mediaName,
+      isPlaying: nextIsPlaying,
+      positionSeconds,
+      updatedAt: serverNow,
+      actorId: actor.id,
+      actorName: actor.name,
+      seq: (prev?.seq ?? 0) + 1,
+    };
+
+    room.playback = playback;
+    return { roomId, playback: { ...playback }, serverNow };
+  }
+
+  public getPlaybackState(actorId: string): {
+    playback: RoomPlaybackState | null;
+    serverNow: number;
+  } {
+    const serverNow = Date.now();
+    const roomId = this.socketToRoom.get(actorId);
+    const room = roomId ? this.rooms.get(roomId) : undefined;
+    return {
+      playback: room?.playback ? { ...room.playback } : null,
+      serverNow,
+    };
   }
 
   public getActiveRoomCount(): number {

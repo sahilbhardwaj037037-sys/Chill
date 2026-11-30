@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { ChatMessage } from '../../../../shared/types/room';
 import type { SelectedMovie } from '../../hooks/useMovieTransfer';
+import { usePlaybackSync } from '../../hooks/usePlaybackSync';
 
 interface VideoStageProps {
   movie: SelectedMovie | null;
@@ -57,6 +58,17 @@ export function VideoStage({
   const [controlsVisible, setControlsVisible] = useState(true);
   const [decodeError, setDecodeError] = useState<string | null>(null);
 
+  const {
+    autoplayBlocked,
+    mismatchMediaName,
+    syncLabel,
+    onVideoLoadedMetadata,
+    emitPlay,
+    emitPause,
+    emitSeek,
+    retryBlockedPlay,
+  } = usePlaybackSync(videoRef, movie);
+
   useEffect(() => {
     setIsPlaying(false);
     setCurrentTime(0);
@@ -66,10 +78,18 @@ export function VideoStage({
 
   useEffect(() => {
     if (!playTrigger || !movie || !videoRef.current) return;
-    void videoRef.current.play().catch(() => {
-      setDecodeError('Playback was blocked or the MP4 codec is unsupported.');
-    });
-  }, [playTrigger, movie]);
+    const video = videoRef.current;
+    setDecodeError(null);
+    void video
+      .play()
+      .then(() => {
+        emitPlay(video.currentTime);
+      })
+      .catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setDecodeError('Playback was blocked or the MP4 codec is unsupported.');
+      });
+  }, [playTrigger, movie, emitPlay]);
 
   const scheduleHideControls = () => {
     if (hideTimerRef.current) {
@@ -94,17 +114,21 @@ export function VideoStage({
     if (!video || !movie) return;
 
     if (video.paused) {
+      setDecodeError(null);
       try {
         await video.play();
         setIsPlaying(true);
         scheduleHideControls();
-      } catch {
+        emitPlay(video.currentTime);
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         setDecodeError('Playback was blocked or the MP4 codec is unsupported.');
       }
     } else {
       video.pause();
       setIsPlaying(false);
       setControlsVisible(true);
+      emitPause(video.currentTime);
     }
   };
 
@@ -120,6 +144,7 @@ export function VideoStage({
     if (!video) return;
     video.currentTime = nextTime;
     setCurrentTime(nextTime);
+    emitSeek(nextTime);
   };
 
   return (
@@ -139,7 +164,10 @@ export function VideoStage({
           playsInline
           onClick={togglePlay}
           onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-          onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
+          onLoadedMetadata={(e) => {
+            setDuration(e.currentTarget.duration);
+            onVideoLoadedMetadata();
+          }}
           onPlay={() => setIsPlaying(true)}
           onPause={() => {
             setIsPlaying(false);
@@ -173,6 +201,39 @@ export function VideoStage({
           className="absolute inset-x-4 top-1/2 -translate-y-1/2 mx-auto max-w-md rounded-xl bg-black/85 border border-red-500/40 px-4 py-3 text-center text-xs text-white"
         >
           {decodeError}
+        </div>
+      )}
+
+      {autoplayBlocked && movie && (
+        <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/45">
+          <button
+            type="button"
+            onClick={() => void retryBlockedPlay()}
+            className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-xs font-semibold text-white shadow-lg hover:bg-[var(--accent-hover)] cursor-pointer"
+          >
+            <Play className="h-4 w-4" aria-hidden="true" />
+            <span>Tap to sync playback</span>
+          </button>
+        </div>
+      )}
+
+      {mismatchMediaName && (
+        <div
+          role="status"
+          className="pointer-events-none absolute top-3 left-3 z-20 rounded-lg bg-black/75 border border-amber-500/40 px-2.5 py-1 text-[11px] text-amber-200"
+        >
+          Room is playing {mismatchMediaName}
+        </div>
+      )}
+
+      {syncLabel && !mismatchMediaName && !isFullscreen && (
+        <div
+          aria-live="polite"
+          className={`pointer-events-none absolute top-2.5 right-2.5 z-20 rounded-md bg-black/65 px-2 py-0.5 text-[10px] font-medium text-white/85 transition-opacity duration-200 ${
+            controlsVisible ? 'opacity-100' : 'opacity-0'
+          }`}
+        >
+          {syncLabel}
         </div>
       )}
 

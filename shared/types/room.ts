@@ -62,12 +62,39 @@ export interface ActiveTransferSummary {
   updatedAt: number;
 }
 
+export type PlaybackAction = 'play' | 'pause' | 'seek';
+
+export interface RoomPlaybackState {
+  mediaId: string;
+  mediaName: string;
+  isPlaying: boolean;
+  positionSeconds: number;
+  updatedAt: number;
+  actorId: string;
+  actorName: string;
+  seq: number;
+}
+
+export interface PlaybackCommandPayload {
+  mediaId: string;
+  mediaName: string;
+  action: PlaybackAction;
+  positionSeconds: number;
+}
+
+export interface PlaybackCommandResult {
+  ok: boolean;
+  playback?: RoomPlaybackState;
+  error?: string;
+}
+
 export interface RoomState {
   roomId: string;
   createdAt: number;
   participants: Participant[];
   messages: ChatMessage[];
   activeTransfer: ActiveTransferSummary | null;
+  playback: RoomPlaybackState | null;
 }
 
 export interface CreateRoomPayload {
@@ -166,6 +193,10 @@ export interface ServerToClientEvents {
   'participant:left': (participant: { id: string; name: string }) => void;
 
   'transfer:updated': (transfer: ActiveTransferSummary | null) => void;
+  'playback:state': (payload: {
+    playback: RoomPlaybackState;
+    serverNow: number;
+  }) => void;
   'webrtc:offer': (payload: {
     transferId: string;
     fromId: string;
@@ -215,6 +246,15 @@ export interface ClientToServerEvents {
   'transfer:clear': (
     payload: { transferId: string },
     callback?: (res: TransferActionResult) => void,
+  ) => void;
+
+  'playback:command': (
+    payload: PlaybackCommandPayload,
+    callback?: (res: PlaybackCommandResult) => void,
+  ) => void;
+  'playback:ping': (callback: (res: { serverNow: number }) => void) => void;
+  'playback:sync-request': (
+    callback?: (res: { playback: RoomPlaybackState | null; serverNow: number }) => void,
   ) => void;
 
   'webrtc:offer': (payload: WebRTCSessionDescriptionPayload) => void;
