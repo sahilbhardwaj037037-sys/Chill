@@ -32,6 +32,7 @@ interface InternalRoom {
   participants: Map<string, InternalParticipant>; // keyed by stable participantId
   messages: ChatMessage[];
   activeTransfer: ActiveTransferSummary | null;
+  transferTimer?: ReturnType<typeof setTimeout>;
   playback: RoomPlaybackState | null;
 }
 
@@ -45,15 +46,29 @@ const ACTIVE_STATUSES = new Set<TransferStatus>([
 const MIN_CHUNK_BYTES = 16 * 1024;
 const MAX_CHUNK_BYTES = 256 * 1024;
 const DEFAULT_DISCONNECT_GRACE_MS = 15_000;
+const DEFAULT_TRANSFER_REQUEST_TIMEOUT_MS = 60_000;
 
 export class RoomStore {
   private rooms = new Map<string, InternalRoom>();
   private socketToRoom = new Map<string, string>();
   private socketToParticipant = new Map<string, string>();
   private readonly disconnectGraceMs: number;
+  private readonly transferRequestTimeoutMs: number;
 
-  constructor(options?: { disconnectGraceMs?: number }) {
+  constructor(options?: {
+    disconnectGraceMs?: number;
+    transferRequestTimeoutMs?: number;
+  }) {
     this.disconnectGraceMs = options?.disconnectGraceMs ?? DEFAULT_DISCONNECT_GRACE_MS;
+    this.transferRequestTimeoutMs =
+      options?.transferRequestTimeoutMs ?? DEFAULT_TRANSFER_REQUEST_TIMEOUT_MS;
+  }
+
+  private clearTransferTimer(room: InternalRoom): void {
+    if (room.transferTimer) {
+      clearTimeout(room.transferTimer);
+      room.transferTimer = undefined;
+    }
   }
 
   private generateRoomId(): string {
@@ -383,6 +398,7 @@ export class RoomStore {
       (room.activeTransfer.senderId === participantId ||
         room.activeTransfer.receiverId === participantId)
     ) {
+      this.clearTransferTimer(room);
       room.activeTransfer = {
         ...room.activeTransfer,
         status: 'cancelled',
@@ -443,6 +459,7 @@ export class RoomStore {
     room.participants.delete(participantId);
 
     if (room.participants.size === 0) {
+      this.clearTransferTimer(room);
       this.rooms.delete(roomId);
       return { leftParticipant, closed: true };
     }
@@ -465,6 +482,7 @@ export class RoomStore {
       (room.activeTransfer.senderId === participantId ||
         room.activeTransfer.receiverId === participantId)
     ) {
+      this.clearTransferTimer(room);
       room.activeTransfer = {
         ...room.activeTransfer,
         status: 'cancelled',
@@ -541,6 +559,7 @@ export class RoomStore {
     senderSocketId: string,
     receiverId: string,
     rawMetadata: TransferMetadata,
+    onRequestTimeout?: (expiredTransfer: ActiveTransferSummary) => void,
   ): { transfer?: ActiveTransferSummary; error?: string } {
     const ctx = this.getParticipantContext(senderSocketId);
     if (!ctx) {
@@ -609,7 +628,25 @@ export class RoomStore {
       updatedAt: now,
     };
 
+    this.clearTransferTimer(room);
     room.activeTransfer = transfer;
+    room.transferTimer = setTimeout(() => {
+      room.transferTimer = undefined;
+      if (
+        room.activeTransfer &&
+        room.activeTransfer.transferId === transfer.transferId &&
+        room.activeTransfer.status === 'requested'
+      ) {
+        room.activeTransfer = {
+          ...room.activeTransfer,
+          status: 'cancelled',
+          reason: 'Transfer request timed out (no response within 60 seconds).',
+          updatedAt: Date.now(),
+        };
+        onRequestTimeout?.({ ...room.activeTransfer });
+      }
+    }, this.transferRequestTimeoutMs);
+
     return { transfer: { ...transfer } };
   }
 
@@ -635,6 +672,7 @@ export class RoomStore {
       return { error: 'This transfer request is no longer pending.' };
     }
 
+    this.clearTransferTimer(ctx.room);
     transfer.status = accepted ? 'accepted' : 'rejected';
     transfer.reason = accepted ? undefined : reason?.trim().slice(0, 160) || 'Declined by receiver.';
     transfer.updatedAt = Date.now();
@@ -663,6 +701,7 @@ export class RoomStore {
       return { error: 'Transfer is already finished.' };
     }
 
+    this.clearTransferTimer(ctx.room);
     transfer.status = 'cancelled';
     transfer.reason =
       reason?.trim().slice(0, 160) ||
@@ -766,6 +805,7 @@ export class RoomStore {
       return { ok: false, error: 'Only transfer participants can clear this state.' };
     }
 
+    this.clearTransferTimer(ctx.room);
     ctx.room.activeTransfer = null;
     return { roomId: ctx.roomId, ok: true };
   }
@@ -812,7 +852,12 @@ export class RoomStore {
     if (!mediaId) {
       return { serverNow, error: 'Invalid media identifier.' };
     }
-    if (action !== 'play' && action !== 'pause' && action !== 'seek') {
+    if (
+      action !== 'play' &&
+      action !== 'pause' &&
+      action !== 'seek' &&
+      action !== 'ended'
+    ) {
       return { serverNow, error: 'Invalid playback action.' };
     }
     if (
@@ -828,7 +873,7 @@ export class RoomStore {
     const nextIsPlaying =
       action === 'play'
         ? true
-        : action === 'pause'
+        : action === 'pause' || action === 'ended'
           ? false
           : prev && prev.mediaId === mediaId
             ? prev.isPlaying
@@ -863,6 +908,7 @@ export class RoomStore {
 
   public dispose(): void {
     for (const room of this.rooms.values()) {
+      this.clearTransferTimer(room);
       for (const entry of room.participants.values()) {
         if (entry.disconnectTimer) {
           clearTimeout(entry.disconnectTimer);

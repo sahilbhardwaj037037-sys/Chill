@@ -306,3 +306,219 @@ test('RoomStore detaches superseded socket on live rejoin and ignores its later 
 
   store.dispose();
 });
+
+test('RoomStore expires pending transfer requests after timeout and rejects late acceptance', async () => {
+  const store = new RoomStore({ transferRequestTimeoutMs: 40 });
+  const created = store.createRoom('host-sock', 'Alex');
+  assert.ok(created.room);
+  const roomId = created.room.roomId;
+
+  const joined = store.joinRoom('guest-sock', roomId, 'Sam');
+  assert.ok(joined.participant);
+
+  let timedOutTransferStatus: string | undefined;
+  let timedOutReason: string | undefined;
+  const req = store.requestTransfer(
+    'host-sock',
+    joined.participant.id,
+    {
+      fileName: 'movie.mp4',
+      fileSizeBytes: 1024 * 1024,
+      mimeType: 'video/mp4',
+      chunkSizeBytes: 64 * 1024,
+      totalChunks: 16,
+    },
+    (expired) => {
+      timedOutTransferStatus = expired.status;
+      timedOutReason = expired.reason;
+    },
+  );
+  assert.equal(req.error, undefined);
+  assert.ok(req.transfer);
+
+  await new Promise((resolve) => setTimeout(resolve, 75));
+
+  assert.equal(timedOutTransferStatus, 'cancelled');
+  assert.match(timedOutReason ?? '', /timed out/i);
+
+  const lateAccept = store.respondToTransfer('guest-sock', req.transfer.transferId, true);
+  assert.equal(lateAccept.transfer, undefined);
+  assert.ok(lateAccept.error);
+
+  store.dispose();
+});
+
+test('RoomStore cancels pending transfer timeout when responded to in time', async () => {
+  const store = new RoomStore({ transferRequestTimeoutMs: 40 });
+  const created = store.createRoom('host-sock', 'Alex');
+  assert.ok(created.room);
+  const roomId = created.room.roomId;
+
+  const joined = store.joinRoom('guest-sock', roomId, 'Sam');
+  assert.ok(joined.participant);
+
+  let expiredCalled = false;
+  const req = store.requestTransfer(
+    'host-sock',
+    joined.participant.id,
+    {
+      fileName: 'movie.mp4',
+      fileSizeBytes: 1024 * 1024,
+      mimeType: 'video/mp4',
+      chunkSizeBytes: 64 * 1024,
+      totalChunks: 16,
+    },
+    () => {
+      expiredCalled = true;
+    },
+  );
+  assert.ok(req.transfer);
+
+  const accepted = store.respondToTransfer('guest-sock', req.transfer.transferId, true);
+  assert.equal(accepted.error, undefined);
+  assert.equal(accepted.transfer?.status, 'accepted');
+
+  await new Promise((resolve) => setTimeout(resolve, 75));
+  assert.equal(expiredCalled, false);
+
+  store.dispose();
+});
+
+test('RoomStore handles ended playback command and allows subsequent replay', () => {
+  const store = new RoomStore();
+  const created = store.createRoom('host-sock', 'Alex');
+  assert.ok(created.room);
+
+  const playRes = store.applyPlaybackCommand('host-sock', {
+    mediaId: 'movie.mp4:1024',
+    mediaName: 'movie.mp4',
+    action: 'play',
+    positionSeconds: 0,
+  });
+  assert.equal(playRes.error, undefined);
+  assert.equal(playRes.playback?.isPlaying, true);
+  assert.equal(playRes.playback?.seq, 1);
+
+  const endedRes = store.applyPlaybackCommand('host-sock', {
+    mediaId: 'movie.mp4:1024',
+    mediaName: 'movie.mp4',
+    action: 'ended',
+    positionSeconds: 120,
+  });
+  assert.equal(endedRes.error, undefined);
+  assert.equal(endedRes.playback?.isPlaying, false);
+  assert.equal(endedRes.playback?.positionSeconds, 120);
+  assert.equal(endedRes.playback?.seq, 2);
+
+  const replayRes = store.applyPlaybackCommand('host-sock', {
+    mediaId: 'movie.mp4:1024',
+    mediaName: 'movie.mp4',
+    action: 'play',
+    positionSeconds: 0,
+  });
+  assert.equal(replayRes.error, undefined);
+  assert.equal(replayRes.playback?.isPlaying, true);
+  assert.equal(replayRes.playback?.positionSeconds, 0);
+  assert.equal(replayRes.playback?.seq, 3);
+
+  store.dispose();
+});
+
+test('RoomStore clears pending transfer timer when cancelled by disconnect or leave', async () => {
+  const store = new RoomStore({ transferRequestTimeoutMs: 40, disconnectGraceMs: 5_000 });
+  const created = store.createRoom('host-sock', 'Alex');
+  assert.ok(created.room);
+  const roomId = created.room.roomId;
+
+  const joined = store.joinRoom('guest-sock', roomId, 'Sam');
+  assert.ok(joined.participant);
+
+  let expiredCalls = 0;
+  const req1 = store.requestTransfer(
+    'host-sock',
+    joined.participant.id,
+    {
+      fileName: 'movie.mp4',
+      fileSizeBytes: 1024 * 1024,
+      mimeType: 'video/mp4',
+      chunkSizeBytes: 64 * 1024,
+      totalChunks: 16,
+    },
+    () => {
+      expiredCalls += 1;
+    },
+  );
+  assert.ok(req1.transfer);
+
+  const disc = store.markDisconnected('guest-sock', () => {});
+  assert.equal(disc.cancelledTransfer?.status, 'cancelled');
+
+  // Reconnect guest and test leaveRoom cancellation while host remains
+  assert.ok(joined.reconnectToken);
+  const rejoin = store.rejoinRoom('guest-sock-2', roomId, joined.participant.id, joined.reconnectToken);
+  assert.equal(rejoin.ok, true);
+
+  const req2 = store.requestTransfer(
+    'host-sock',
+    joined.participant.id,
+    {
+      fileName: 'movie2.mp4',
+      fileSizeBytes: 1024 * 1024,
+      mimeType: 'video/mp4',
+      chunkSizeBytes: 64 * 1024,
+      totalChunks: 16,
+    },
+    () => {
+      expiredCalls += 1;
+    },
+  );
+  assert.ok(req2.transfer);
+
+  const left = store.leaveRoom('guest-sock-2');
+  assert.equal(left.closed, false);
+  assert.equal(left.cancelledTransfer?.status, 'cancelled');
+
+  await new Promise((resolve) => setTimeout(resolve, 75));
+  assert.equal(expiredCalls, 0);
+
+  store.dispose();
+});
+
+test('RoomStore preserves completed transfer metadata on rejoin while cancelling in-progress transfers on disconnect', () => {
+  const store = new RoomStore({ disconnectGraceMs: 5_000 });
+  const created = store.createRoom('host-sock', 'Alex');
+  assert.ok(created.room && created.participantId && created.reconnectToken);
+  const roomId = created.room.roomId;
+
+  const joined = store.joinRoom('guest-sock', roomId, 'Sam');
+  assert.ok(joined.participant && joined.reconnectToken);
+
+  const req = store.requestTransfer('host-sock', joined.participant.id, {
+    fileName: 'movie.mp4',
+    fileSizeBytes: 14 * 1024 * 1024,
+    mimeType: 'video/mp4',
+    chunkSizeBytes: 64 * 1024,
+    totalChunks: 224,
+  });
+  assert.ok(req.transfer);
+  const transferId = req.transfer.transferId;
+
+  store.respondToTransfer('guest-sock', transferId, true);
+  store.updateTransferProgress('guest-sock', transferId, 'completed', 14 * 1024 * 1024);
+
+  // Guest disconnects and rejoins after completed transfer: activeTransfer stays completed
+  const disc = store.markDisconnected('guest-sock', () => {});
+  assert.equal(disc.cancelledTransfer, undefined);
+
+  const rejoin = store.rejoinRoom(
+    'guest-sock-2',
+    roomId,
+    joined.participant.id,
+    joined.reconnectToken,
+  );
+  assert.equal(rejoin.ok, true);
+  assert.equal(rejoin.room?.activeTransfer?.transferId, transferId);
+  assert.equal(rejoin.room?.activeTransfer?.status, 'completed');
+
+  store.dispose();
+});

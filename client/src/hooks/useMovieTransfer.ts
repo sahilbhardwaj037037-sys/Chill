@@ -7,6 +7,7 @@ import { useSocket } from '../context/SocketContext';
 import {
   checkOpfsSupport,
   deleteOpfsMovie,
+  loadOpfsMovie,
 } from '../services/storage/opfsStorage';
 import {
   createReceiverTransferSession,
@@ -14,6 +15,56 @@ import {
   TRANSFER_CONFIG,
   type P2PTransferSession,
 } from '../services/webrtc/p2pTransfer';
+
+const COMPLETED_OPFS_STORAGE_PREFIX = 'chill_completed_opfs:';
+
+interface StoredOpfsRecord {
+  transferId: string;
+  fileName: string;
+  fileSizeBytes: number;
+}
+
+function readStoredOpfsRecord(roomId: string): StoredOpfsRecord | null {
+  try {
+    const raw = sessionStorage.getItem(`${COMPLETED_OPFS_STORAGE_PREFIX}${roomId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredOpfsRecord>;
+    if (
+      typeof parsed.transferId === 'string' &&
+      typeof parsed.fileName === 'string' &&
+      typeof parsed.fileSizeBytes === 'number' &&
+      parsed.fileSizeBytes > 0
+    ) {
+      return {
+        transferId: parsed.transferId,
+        fileName: parsed.fileName,
+        fileSizeBytes: parsed.fileSizeBytes,
+      };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
+
+function writeStoredOpfsRecord(roomId: string, record: StoredOpfsRecord): void {
+  try {
+    sessionStorage.setItem(
+      `${COMPLETED_OPFS_STORAGE_PREFIX}${roomId}`,
+      JSON.stringify(record),
+    );
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function clearStoredOpfsRecord(roomId: string): void {
+  try {
+    sessionStorage.removeItem(`${COMPLETED_OPFS_STORAGE_PREFIX}${roomId}`);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export interface SelectedMovie {
   file: File;
@@ -58,6 +109,7 @@ export function useMovieTransfer(
   } | null>(null);
   const startTimeRef = useRef<number | null>(null);
   const currentBytesRef = useRef<number>(0);
+  const attemptedRestoreRef = useRef<string | null>(null);
 
   const [senderQueuedBytes, setSenderQueuedBytes] = useState(0);
   const [receiverWrittenBytes, setReceiverWrittenBytes] = useState(0);
@@ -299,6 +351,14 @@ export function useMovieTransfer(
                 bytesTransferred: receivedFile.size,
               });
 
+              if (room?.roomId) {
+                writeStoredOpfsRecord(room.roomId, {
+                  transferId: targetTransferId,
+                  fileName: activeMetadata.fileName,
+                  fileSizeBytes: receivedFile.size,
+                });
+              }
+
               const objectUrl = URL.createObjectURL(receivedFile);
               onMovieReady({
                 file: receivedFile,
@@ -347,6 +407,55 @@ export function useMovieTransfer(
     sendOffer,
     updateMetrics,
   ]);
+
+  // Restore completed OPFS movie after reconnect or tab recovery
+  useEffect(() => {
+    if (selectedMovie || !room?.roomId) return;
+
+    const candidate: StoredOpfsRecord | null =
+      activeTransfer &&
+      activeTransfer.status === 'completed' &&
+      participantId &&
+      activeTransfer.receiverId === participantId
+        ? {
+            transferId: activeTransfer.transferId,
+            fileName: activeTransfer.metadata.fileName,
+            fileSizeBytes: activeTransfer.metadata.fileSizeBytes,
+          }
+        : readStoredOpfsRecord(room.roomId);
+
+    if (!candidate) return;
+
+    const attemptKey = `${room.roomId}:${candidate.transferId}`;
+    if (attemptedRestoreRef.current === attemptKey) return;
+
+    let cancelled = false;
+    void loadOpfsMovie(
+      candidate.transferId,
+      candidate.fileName,
+      candidate.fileSizeBytes,
+    ).then((restoredFile) => {
+      if (cancelled) return;
+      attemptedRestoreRef.current = attemptKey;
+      if (!restoredFile) {
+        clearStoredOpfsRecord(room.roomId);
+        return;
+      }
+      const objectUrl = URL.createObjectURL(restoredFile);
+      onMovieReady({
+        file: restoredFile,
+        objectUrl,
+        name: candidate.fileName,
+        sizeBytes: restoredFile.size,
+        source: 'received_opfs',
+        transferId: candidate.transferId,
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedMovie, room?.roomId, activeTransfer, participantId, onMovieReady]);
 
   // Clean up on unmount
   useEffect(() => {
@@ -425,12 +534,15 @@ export function useMovieTransfer(
 
   const deleteSavedMovie = useCallback(
     async (transferId: string) => {
+      if (room?.roomId) {
+        clearStoredOpfsRecord(room.roomId);
+      }
       await deleteOpfsMovie(transferId);
       if (selectedMovie?.transferId === transferId) {
         onMovieReady(null);
       }
     },
-    [onMovieReady, selectedMovie?.transferId],
+    [onMovieReady, room?.roomId, selectedMovie?.transferId],
   );
 
   return {

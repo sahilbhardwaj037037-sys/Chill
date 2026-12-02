@@ -18,6 +18,7 @@ interface VideoStageProps {
   movie: SelectedMovie | null;
   isFullscreen: boolean;
   onToggleFullscreen: () => void;
+  onEnterNativeFullscreen?: () => void;
   floatingMessages: ChatMessage[];
   showFloatingChat: boolean;
   onToggleFloatingChat: () => void;
@@ -41,6 +42,7 @@ export function VideoStage({
   movie,
   isFullscreen,
   onToggleFullscreen,
+  onEnterNativeFullscreen,
   floatingMessages,
   showFloatingChat,
   onToggleFloatingChat,
@@ -48,6 +50,7 @@ export function VideoStage({
   unreadCount = 0,
   playTrigger = 0,
 }: VideoStageProps) {
+  const fullscreenButtonExits = isFullscreen && !onEnterNativeFullscreen;
   const videoRef = useRef<HTMLVideoElement>(null);
   const hideTimerRef = useRef<number | null>(null);
 
@@ -66,6 +69,7 @@ export function VideoStage({
     emitPlay,
     emitPause,
     emitSeek,
+    emitEnded,
     retryBlockedPlay,
   } = usePlaybackSync(videoRef, movie);
 
@@ -154,7 +158,7 @@ export function VideoStage({
       className={
         isFullscreen
           ? 'relative flex-1 min-w-0 min-h-0 h-full w-full flex items-center justify-center bg-black select-none overflow-hidden'
-          : 'relative w-full aspect-video max-h-[calc(100dvh-3.5rem)] overflow-hidden rounded-none lg:rounded-2xl bg-black border-b lg:border border-[var(--border-subtle)] select-none'
+          : 'relative w-full aspect-video max-h-[38dvh] lg:max-h-[calc(100dvh-3.5rem)] overflow-hidden rounded-none lg:rounded-2xl bg-black border-b lg:border border-[var(--border-subtle)] select-none'
       }
     >
       {movie ? (
@@ -172,6 +176,15 @@ export function VideoStage({
           onPause={() => {
             setIsPlaying(false);
             setControlsVisible(true);
+          }}
+          onEnded={(e) => {
+            setIsPlaying(false);
+            setControlsVisible(true);
+            emitEnded(
+              Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0
+                ? e.currentTarget.duration
+                : e.currentTarget.currentTime,
+            );
           }}
           onError={() =>
             setDecodeError(
@@ -381,17 +394,17 @@ export function VideoStage({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onToggleFullscreen}
-              aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+              onClick={onEnterNativeFullscreen ?? onToggleFullscreen}
+              aria-label={fullscreenButtonExits ? 'Exit fullscreen' : 'Enter fullscreen'}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-white/15 px-2.5 text-xs font-medium hover:bg-white/25 cursor-pointer"
             >
-              {isFullscreen ? (
+              {fullscreenButtonExits ? (
                 <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
               ) : (
                 <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
               )}
               <span className="hidden sm:inline">
-                {isFullscreen ? 'Exit' : 'Fullscreen'}
+                {fullscreenButtonExits ? 'Exit' : 'Fullscreen'}
               </span>
             </button>
           </div>

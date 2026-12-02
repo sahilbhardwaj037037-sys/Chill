@@ -114,6 +114,7 @@ export function SocketProvider({ children }: { children: ReactNode }) {
     reconnectToken: string;
   } | null>(null);
   const rejoinInFlightRef = useRef(false);
+  const hasRttClockSampleRef = useRef(false);
 
   const ensureConnected = useCallback((): Promise<void> => {
     if (socket.connected) {
@@ -155,12 +156,15 @@ export function SocketProvider({ children }: { children: ReactNode }) {
       socket.emit('playback:ping', ({ serverNow }) => {
         const rtt = Date.now() - t0;
         const estimatedServerAtRecv = serverNow + rtt / 2;
+        hasRttClockSampleRef.current = true;
         setClockOffsetMs(estimatedServerAtRecv - Date.now());
       });
       socket.emit('playback:sync-request', (res) => {
         if (!res) return;
-        const estimatedOffset = res.serverNow - Date.now();
-        setClockOffsetMs((prev) => (prev === 0 ? estimatedOffset : prev));
+        if (!hasRttClockSampleRef.current) {
+          const estimatedOffset = res.serverNow - Date.now();
+          setClockOffsetMs((prev) => (prev === 0 ? estimatedOffset : prev));
+        }
         setRoom((prev) => {
           if (!prev || !res.playback) return prev;
           if (prev.playback && res.playback.seq < prev.playback.seq) return prev;
@@ -269,7 +273,9 @@ export function SocketProvider({ children }: { children: ReactNode }) {
       playback: RoomPlaybackState;
       serverNow: number;
     }) => {
-      setClockOffsetMs(serverNow - Date.now());
+      if (!hasRttClockSampleRef.current) {
+        setClockOffsetMs(serverNow - Date.now());
+      }
       setRoom((prev) => {
         if (!prev) return prev;
         if (prev.playback && playback.seq < prev.playback.seq) return prev;
@@ -495,7 +501,9 @@ export function SocketProvider({ children }: { children: ReactNode }) {
   const requestPlaybackSync = useCallback(() => {
     socket.emit('playback:sync-request', (res) => {
       if (!res) return;
-      setClockOffsetMs(res.serverNow - Date.now());
+      if (!hasRttClockSampleRef.current) {
+        setClockOffsetMs(res.serverNow - Date.now());
+      }
       setRoom((prev) => {
         if (!prev || !res.playback) return prev;
         if (prev.playback && res.playback.seq < prev.playback.seq) return prev;

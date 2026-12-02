@@ -20,6 +20,8 @@ import { BrandLogo } from '../components/ui/BrandLogo';
 import { StatusBanner } from '../components/ui/StatusBanner';
 import { ThemeToggle } from '../components/ui/ThemeToggle';
 import { useSocket } from '../context/SocketContext';
+import { useMobileKeyboardInset } from '../hooks/useMobileKeyboardInset';
+import { DESKTOP_BREAKPOINT_PX } from '../../../shared/utils/keyboardInset';
 import type { SelectedMovie } from '../hooks/useMovieTransfer';
 
 export function WatchRoomPage() {
@@ -47,12 +49,17 @@ export function WatchRoomPage() {
   const [portraitChatCollapsed, setPortraitChatCollapsed] = useState(false);
 
   // Mobile landscape / fullscreen state
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fullscreenMode, setFullscreenMode] = useState<'off' | 'auto-theater' | 'explicit'>('off');
+  const isFullscreen = fullscreenMode !== 'off';
   const [chatDrawerOpen, setChatDrawerOpen] = useState(false);
   const [showFloatingChat, setShowFloatingChat] = useState(true);
   const [floatingMessages, setFloatingMessages] = useState<ChatMessage[]>([]);
   const [unreadWhileDrawerClosed, setUnreadWhileDrawerClosed] = useState(0);
+  const { keyboardInsetPx } = useMobileKeyboardInset(isFullscreen);
   const lastSeenMessageCountRef = useRef(0);
+
+  const isPortraitKeyboardActive = !isFullscreen && keyboardInsetPx > 0;
+  const isLandscapeKeyboardActive = isFullscreen && keyboardInsetPx > 0;
 
   // Redirect to Join page if user opens /room/:roomId directly without joining
   useEffect(() => {
@@ -76,24 +83,57 @@ export function WatchRoomPage() {
     };
   }, [selectedMovie]);
 
-  // Auto-detect mobile landscape orientation for theater mode
+  // Auto-detect genuine mobile landscape orientation for theater mode
+  // (guard against portrait virtual-keyboard resize making height < width)
   useEffect(() => {
-    const mq = window.matchMedia('(max-height: 500px) and (orientation: landscape)');
     const syncLandscape = () => {
-      if (mq.matches) {
-        setIsFullscreen(true);
+      const activeTag = document.activeElement?.tagName;
+      if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') {
+        return;
+      }
+
+      const orientationType = window.screen?.orientation?.type;
+      if (orientationType) {
+        if (orientationType.startsWith('portrait')) return;
+        if (
+          orientationType.startsWith('landscape') &&
+          window.innerHeight <= 500 &&
+          window.innerWidth > window.innerHeight
+        ) {
+          setFullscreenMode((mode) => mode === 'off' ? 'auto-theater' : mode);
+        }
+        return;
+      }
+
+      if (
+        window.matchMedia('(orientation: landscape)').matches &&
+        window.innerHeight <= 500 &&
+        window.innerWidth > window.innerHeight
+      ) {
+        setFullscreenMode((mode) => mode === 'off' ? 'auto-theater' : mode);
       }
     };
+
     syncLandscape();
-    mq.addEventListener('change', syncLandscape);
-    return () => mq.removeEventListener('change', syncLandscape);
+    const landscapeViewport = window.matchMedia('(max-height: 500px) and (orientation: landscape)');
+    landscapeViewport.addEventListener('change', syncLandscape);
+    window.screen?.orientation?.addEventListener?.('change', syncLandscape);
+    return () => {
+      landscapeViewport.removeEventListener('change', syncLandscape);
+      window.screen?.orientation?.removeEventListener?.('change', syncLandscape);
+    };
   }, []);
+
+  const handleToggleChatDrawer = () => {
+    setChatDrawerOpen((open) => !open);
+    setUnreadWhileDrawerClosed(0);
+  };
 
   // Sync native fullscreen exit (e.g. pressing Esc)
   useEffect(() => {
     const onFsChange = () => {
       if (!document.fullscreenElement) {
-        setIsFullscreen(false);
+        setFullscreenMode('off');
         setChatDrawerOpen(false);
       }
     };
@@ -136,27 +176,30 @@ export function WatchRoomPage() {
     }
   }, [chatDrawerOpen]);
 
+  const enterFullscreen = async () => {
+    setFullscreenMode('explicit');
+    try {
+      await stageWrapperRef.current?.requestFullscreen({ navigationUI: 'hide' });
+    } catch {
+      // Keep CSS theater mode if native fullscreen is unavailable.
+    }
+  };
+
   const handleToggleFullscreen = async () => {
     if (!isFullscreen) {
-      setIsFullscreen(true);
+      await enterFullscreen();
+      return;
+    }
+
+    if (document.fullscreenElement === stageWrapperRef.current) {
       try {
-        if (stageWrapperRef.current?.requestFullscreen) {
-          await stageWrapperRef.current.requestFullscreen();
-        }
+        await document.exitFullscreen();
       } catch {
-        // Fallback to CSS fixed theater mode (e.g. iOS Safari)
-      }
-    } else {
-      setIsFullscreen(false);
-      setChatDrawerOpen(false);
-      if (document.fullscreenElement) {
-        try {
-          await document.exitFullscreen();
-        } catch {
-          // Ignore
-        }
+        return;
       }
     }
+    setFullscreenMode('off');
+    setChatDrawerOpen(false);
   };
 
   const handleLeave = () => {
@@ -189,16 +232,23 @@ export function WatchRoomPage() {
   const isHost = Boolean(currentParticipant?.isHost);
   const waitingForPeer = room.participants.length < 2;
 
+  // Let chat overlap the stage in very short viewports so the composer
+  // stays above the keyboard without moving or resizing the player.
+  const keyboardChatBounds = keyboardInsetPx > 0 ? {
+    bottom: keyboardInsetPx,
+    top: `min(0px, calc(100% - ${keyboardInsetPx}px - 8rem))`,
+  } : undefined;
+
   return (
     <div
       ref={stageWrapperRef}
       className={
         isFullscreen
-          ? 'fixed inset-0 z-40 h-screen h-dvh w-screen overflow-hidden flex flex-col bg-black text-[var(--text-primary)]'
-          : 'h-screen h-dvh overflow-hidden flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]'
+          ? 'fixed inset-0 z-40 h-viewport w-screen overflow-hidden flex flex-col bg-black text-[var(--text-primary)]'
+          : 'max-lg:fixed max-lg:inset-x-0 max-lg:top-0 h-viewport overflow-hidden flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]'
       }
     >
-      {/* Top Bar (hidden in fullscreen/landscape theater mode) */}
+      {/* Top Bar (hidden only in fullscreen/landscape theater mode — stays anchored in portrait so video never shifts) */}
       {!isFullscreen && (
         <header className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/90 backdrop-blur-md">
           <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-2 px-3 py-2 lg:py-2.5 sm:px-5">
@@ -250,7 +300,7 @@ export function WatchRoomPage() {
       <main
         className={
           isFullscreen
-            ? 'flex-1 min-h-0 min-w-0 flex flex-col min-[520px]:flex-row w-full h-full overflow-hidden'
+            ? 'flex-1 min-h-0 min-w-0 flex flex-col min-[480px]:flex-row w-full h-full overflow-hidden'
             : 'flex-1 min-h-0 flex flex-col lg:flex-row mx-auto w-full max-w-[1600px] overflow-hidden'
         }
       >
@@ -260,7 +310,7 @@ export function WatchRoomPage() {
             isFullscreen
               ? 'flex-1 min-w-0 min-h-0 flex flex-col h-full'
               : `flex flex-col min-w-0 ${
-                  portraitChatCollapsed ? 'flex-1 min-h-0' : 'shrink-0'
+                  portraitChatCollapsed ? 'flex-1 min-h-0' : 'shrink-0 max-lg:max-h-[calc(100%-8rem)]'
                 } lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:p-5 lg:gap-4`
           }
         >
@@ -270,24 +320,32 @@ export function WatchRoomPage() {
               movie={selectedMovie}
               isFullscreen={isFullscreen}
               onToggleFullscreen={handleToggleFullscreen}
+              onEnterNativeFullscreen={
+                fullscreenMode === 'auto-theater' && document.fullscreenEnabled
+                  ? enterFullscreen
+                  : undefined
+              }
               floatingMessages={isFullscreen && !chatDrawerOpen ? floatingMessages : []}
               showFloatingChat={showFloatingChat}
               onToggleFloatingChat={() => setShowFloatingChat((v) => !v)}
-              onOpenChatDrawer={() => {
-                setChatDrawerOpen((open) => !open);
-                setUnreadWhileDrawerClosed(0);
-              }}
+              onOpenChatDrawer={handleToggleChatDrawer}
               unreadCount={unreadWhileDrawerClosed}
               playTrigger={playTrigger}
             />
           </div>
 
           {!isFullscreen && (
-            <>
+            <div className={portraitChatCollapsed
+              ? 'contents'
+              : 'flex min-h-0 flex-col overflow-y-auto overscroll-contain lg:contents'}
+            >
               {/* Connection & Room Status Banners (compact on mobile; hide waiting banner when transfer active) */}
               {(phase === 'reconnecting' ||
                 phase === 'connection_lost' ||
-                (waitingForPeer && phase === 'connected' && !room.activeTransfer)) && (
+                (waitingForPeer &&
+                  phase === 'connected' &&
+                  !room.activeTransfer &&
+                  !isPortraitKeyboardActive)) && (
                 <div className="shrink-0 px-3 pt-2 lg:px-0 lg:pt-0 space-y-2">
                   {phase === 'reconnecting' && <StatusBanner kind="reconnecting" />}
                   {phase === 'connection_lost' && (
@@ -297,7 +355,10 @@ export function WatchRoomPage() {
                       onRetry={reconnect}
                     />
                   )}
-                  {waitingForPeer && phase === 'connected' && !room.activeTransfer && (
+                  {waitingForPeer &&
+                    phase === 'connected' &&
+                    !room.activeTransfer &&
+                    !isPortraitKeyboardActive && (
                     <StatusBanner
                       kind="waiting_for_peer"
                       onRetry={() => setShareOpen(true)}
@@ -308,7 +369,11 @@ export function WatchRoomPage() {
               )}
 
               {/* Mobile Portrait Room Summary + Collapse Chat Bar (YouTube Live UX) */}
-              <div className="shrink-0 flex lg:hidden items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border-subtle)]">
+              <div
+                className={`shrink-0 ${
+                  isPortraitKeyboardActive ? 'hidden' : 'flex lg:hidden'
+                } items-center justify-between gap-2 px-3 py-2 border-b border-[var(--border-subtle)]`}
+              >
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-bold tracking-wider text-[var(--text-primary)]">
@@ -354,11 +419,13 @@ export function WatchRoomPage() {
               {/* Scrollable lower info area when chat is collapsed or transfer active on mobile, or always on desktop */}
               <div
                 className={
-                  portraitChatCollapsed
-                    ? 'flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-3 lg:px-0 lg:py-0 lg:overflow-visible'
-                    : room.activeTransfer
-                      ? 'shrink-0 px-3 py-1.5 lg:px-0 lg:py-0'
-                      : 'hidden lg:block'
+                  isPortraitKeyboardActive
+                    ? 'hidden lg:block'
+                    : portraitChatCollapsed
+                      ? 'flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-3 lg:px-0 lg:py-0 lg:overflow-visible'
+                      : room.activeTransfer
+                        ? 'shrink-0 px-3 py-1.5 lg:px-0 lg:py-0'
+                        : 'hidden lg:block'
                 }
               >
                 <MovieTransferPanel
@@ -379,7 +446,7 @@ export function WatchRoomPage() {
                   </div>
                 )}
               </div>
-            </>
+            </div>
           )}
         </div>
 
@@ -437,23 +504,32 @@ export function WatchRoomPage() {
 
         {/* Mobile Portrait Live Chat underneath video (YouTube Live UX) */}
         {!portraitChatCollapsed && !isFullscreen && (
-          <div className="flex-1 min-h-0 flex flex-col lg:hidden overflow-hidden pb-[env(safe-area-inset-bottom)]">
-            <ChatPanel
-              messages={room.messages}
-              currentParticipantId={participantId}
-              onSendMessage={sendMessage}
-              onCollapse={() => setPortraitChatCollapsed(true)}
-            />
+          <div className="relative flex-1 min-h-0 lg:hidden">
+            <div
+              className="absolute inset-x-0 z-30"
+              style={keyboardChatBounds ?? { top: 0, bottom: 'env(safe-area-inset-bottom)' }}
+            >
+              <ChatPanel
+                messages={room.messages}
+                currentParticipantId={participantId}
+                onSendMessage={sendMessage}
+                onCollapse={() => setPortraitChatCollapsed(true)}
+              />
+            </div>
           </div>
         )}
 
-        {/* Fullscreen Side/Split Chat Panel (Desktop & Mobile) — resizes video without blur or overlay */}
+        {/* Fullscreen Side/Split Chat Panel (Desktop & Mobile) — only chat adapts to keyboard inset */}
         {isFullscreen && chatDrawerOpen && (
           <aside
             aria-label="Live chat panel"
-            className="h-[44dvh] min-[520px]:h-full w-full min-[520px]:w-72 md:w-80 lg:w-96 shrink-0 border-t min-[520px]:border-t-0 min-[520px]:border-l border-[var(--border-strong)] bg-[var(--bg-surface)] flex flex-col min-h-0 overflow-hidden pb-[env(safe-area-inset-bottom)]"
+            className={`relative h-[44dvh] min-[480px]:h-full w-full min-[480px]:w-72 md:w-80 lg:w-96 shrink-0 border-t min-[480px]:border-t-0 min-[480px]:border-l border-[var(--border-strong)] bg-[var(--bg-surface)] flex flex-col min-h-0 ${keyboardChatBounds ? 'z-30' : 'overflow-hidden'}`}
           >
-            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-2.5 shrink-0">
+            <div
+              className={`${
+                isLandscapeKeyboardActive ? 'hidden lg:flex' : 'flex'
+              } items-center justify-between border-b border-[var(--border-subtle)] px-4 py-2.5 shrink-0`}
+            >
               <span className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
                 Room {room.roomId}
               </span>
@@ -466,11 +542,20 @@ export function WatchRoomPage() {
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
             </div>
-            <div className="flex-1 min-h-0">
+            <div
+              className={isLandscapeKeyboardActive
+                ? 'theater-chat-keyboard absolute inset-x-0'
+                : 'flex-1 min-h-0 pb-[env(safe-area-inset-bottom)]'}
+              style={isLandscapeKeyboardActive
+                ? { top: 'calc(100% - 100dvh)',
+                    height: `max(0px, calc(100dvh - ${keyboardInsetPx}px))` }
+                : undefined}
+            >
               <ChatPanel
                 messages={room.messages}
                 currentParticipantId={participantId}
                 onSendMessage={sendMessage}
+                mobileTheater={window.innerWidth < DESKTOP_BREAKPOINT_PX}
               />
             </div>
           </aside>

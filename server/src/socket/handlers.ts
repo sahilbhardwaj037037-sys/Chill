@@ -117,6 +117,9 @@ export function registerSocketHandlers(io: TypedServer, store: RoomStore): void 
         socket.id,
         payload?.receiverId ?? '',
         payload?.metadata,
+        (expiredTransfer) => {
+          io.to(expiredTransfer.roomId).emit('transfer:updated', expiredTransfer);
+        },
       );
 
       if (!result.transfer) {

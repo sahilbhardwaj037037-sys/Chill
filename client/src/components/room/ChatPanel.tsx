@@ -7,7 +7,10 @@ interface ChatPanelProps {
   currentParticipantId: string | null;
   onSendMessage: (text: string) => Promise<{ ok: boolean; error?: string }>;
   onCollapse?: () => void;
+  onInputFocus?: () => void;
+  onInputBlur?: () => void;
   title?: string;
+  mobileTheater?: boolean;
 }
 
 function formatTime(timestamp: number): string {
@@ -22,7 +25,10 @@ export function ChatPanel({
   currentParticipantId,
   onSendMessage,
   onCollapse,
+  onInputFocus,
+  onInputBlur,
   title = 'Live Chat',
+  mobileTheater = false,
 }: ChatPanelProps) {
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
@@ -58,7 +64,7 @@ export function ChatPanel({
       aria-label={title}
       className="flex h-full min-h-0 flex-col bg-[var(--bg-surface)]"
     >
-      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3.5 py-2 lg:px-4 lg:py-3 shrink-0">
+      <div className="chat-heading flex items-center justify-between border-b border-[var(--border-subtle)] px-3.5 py-2 lg:px-4 lg:py-3 shrink-0">
         <div className="flex items-center gap-2">
           <MessageSquare className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
           <h2 className="text-sm font-semibold text-[var(--text-primary)]">{title}</h2>
@@ -79,10 +85,10 @@ export function ChatPanel({
 
       <div
         ref={listRef}
-        className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3.5 py-2.5 lg:px-4 lg:py-3 space-y-2.5 lg:space-y-3"
+        className="chat-messages flex-1 min-h-0 overflow-y-auto overscroll-contain px-3.5 py-2.5 lg:px-4 lg:py-3 space-y-2.5 lg:space-y-3"
       >
         {messages.length === 0 ? (
-          <div className="flex h-full min-h-[120px] flex-col items-center justify-center text-center px-4">
+          <div className="flex h-full min-h-0 flex-col items-center justify-center text-center px-4 py-4">
             <p className="text-xs font-medium text-[var(--text-secondary)]">
               No messages yet.
             </p>
@@ -127,23 +133,27 @@ export function ChatPanel({
 
       <form
         onSubmit={handleSubmit}
-        className="border-t border-[var(--border-subtle)] p-2.5 sm:p-3 shrink-0 bg-[var(--bg-surface)]"
+        className="chat-composer border-t border-[var(--border-subtle)] p-2.5 sm:p-3 shrink-0 bg-[var(--bg-surface)]"
       >
         {error && (
           <p role="alert" className="mb-1.5 text-[11px] text-red-500">
             {error}
           </p>
         )}
-        <div className="flex items-center gap-2">
+        <div className="chat-composer-row flex items-center gap-2">
           <label htmlFor="chat-input" className="visually-hidden">
             Chat message
           </label>
           <input
             id="chat-input"
             type="text"
+            autoComplete={mobileTheater ? 'off' : undefined}
+            enterKeyHint={mobileTheater ? 'send' : undefined}
             maxLength={500}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
+            onFocus={onInputFocus}
+            onBlur={onInputBlur}
             placeholder="Send a message…"
             className="flex-1 min-w-0 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
           />

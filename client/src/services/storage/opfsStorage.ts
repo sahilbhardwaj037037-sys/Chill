@@ -9,6 +9,7 @@
  */
 
 const MOVIES_DIR = 'chill-movies';
+const OPFS_WRITE_BUFFER_BYTES = 1024 * 1024; // 1 MiB write coalescing buffer
 
 export interface StorageCapability {
   supported: boolean;
@@ -109,20 +110,41 @@ export async function createOpfsMovieWriter(
   const fileName = getSafeFileName(transferId);
   const fileHandle = await dir.getFileHandle(fileName, { create: true });
   const writable = await fileHandle.createWritable();
+  let writeBuffer = new Uint8Array(OPFS_WRITE_BUFFER_BYTES);
+  let bufferedBytes = 0;
   let closed = false;
+
+  const flushWriteBuffer = async () => {
+    if (bufferedBytes === 0) return;
+    const slice = writeBuffer.slice(0, bufferedBytes);
+    bufferedBytes = 0;
+    await writable.write(slice.buffer);
+  };
 
   return {
     async writeChunk(chunk: Uint8Array) {
       if (closed) {
         throw new Error('Storage writer is already closed.');
       }
-      // Pass a clean ArrayBuffer slice for strict TypeScript BlobPart compatibility
-      const bufferCopy = new Uint8Array(chunk).buffer;
-      await writable.write(bufferCopy);
+
+      if (chunk.byteLength >= OPFS_WRITE_BUFFER_BYTES) {
+        await flushWriteBuffer();
+        const directCopy = new Uint8Array(chunk).buffer;
+        await writable.write(directCopy);
+        return;
+      }
+
+      if (bufferedBytes + chunk.byteLength > OPFS_WRITE_BUFFER_BYTES) {
+        await flushWriteBuffer();
+      }
+
+      writeBuffer.set(chunk, bufferedBytes);
+      bufferedBytes += chunk.byteLength;
     },
 
     async finalize() {
       if (!closed) {
+        await flushWriteBuffer();
         closed = true;
         await writable.close();
       }
@@ -130,6 +152,7 @@ export async function createOpfsMovieWriter(
     },
 
     async abort() {
+      bufferedBytes = 0;
       if (!closed) {
         closed = true;
         try {
@@ -145,6 +168,33 @@ export async function createOpfsMovieWriter(
       }
     },
   };
+}
+
+export async function loadOpfsMovie(
+  transferId: string,
+  expectedFileName: string,
+  expectedSizeBytes: number,
+): Promise<File | null> {
+  const support = checkOpfsSupport();
+  if (!support.supported) return null;
+
+  try {
+    const root = await navigator.storage.getDirectory();
+    const dir = await root.getDirectoryHandle(MOVIES_DIR, { create: false });
+    const fileHandle = await dir.getFileHandle(getSafeFileName(transferId), {
+      create: false,
+    });
+    const storedFile = await fileHandle.getFile();
+    if (storedFile.size !== expectedSizeBytes || storedFile.size <= 0) {
+      return null;
+    }
+    return new File([storedFile], expectedFileName, {
+      type: 'video/mp4',
+      lastModified: storedFile.lastModified,
+    });
+  } catch {
+    return null;
+  }
 }
 
 export async function deleteOpfsMovie(transferId: string): Promise<void> {

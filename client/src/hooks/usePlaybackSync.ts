@@ -202,6 +202,20 @@ export function usePlaybackSync(
     [movie, movieMediaId, sendPlaybackCommand],
   );
 
+  const emitEnded = useCallback(
+    (positionSeconds: number) => {
+      if (!movie || !movieMediaId) return;
+      if (!playback?.isPlaying || playback.mediaId !== movieMediaId) return;
+      void sendPlaybackCommand({
+        mediaId: movieMediaId,
+        mediaName: movie.name,
+        action: 'ended',
+        positionSeconds: Math.max(0, positionSeconds),
+      });
+    },
+    [movie, movieMediaId, playback?.isPlaying, playback?.mediaId, sendPlaybackCommand],
+  );
+
   const retryBlockedPlay = useCallback(async () => {
     if (!playback) return;
     await applyRemotePlayback(playback);
@@ -216,6 +230,7 @@ export function usePlaybackSync(
     emitPlay,
     emitPause,
     emitSeek,
+    emitEnded,
     retryBlockedPlay,
   };
 }

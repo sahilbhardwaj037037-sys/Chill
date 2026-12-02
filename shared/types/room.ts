@@ -62,7 +62,7 @@ export interface ActiveTransferSummary {
   updatedAt: number;
 }
 
-export type PlaybackAction = 'play' | 'pause' | 'seek';
+export type PlaybackAction = 'play' | 'pause' | 'seek' | 'ended';
 
 export interface RoomPlaybackState {
   mediaId: string;

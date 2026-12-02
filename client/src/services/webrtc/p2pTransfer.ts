@@ -21,10 +21,12 @@ export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
 
 export const TRANSFER_CONFIG = {
   chunkSizeBytes: 64 * 1024, // 64 KiB
-  highWaterMarkBytes: 1024 * 1024, // 1 MiB
-  lowWaterMarkBytes: 256 * 1024, // 256 KiB
-  ackBatchBytes: 512 * 1024, // 512 KiB receiver acknowledgement batch
+  readBlockBytes: 1024 * 1024, // 1 MiB File API read block
+  highWaterMarkBytes: 4 * 1024 * 1024, // 4 MiB SCTP send buffer ceiling
+  lowWaterMarkBytes: 1024 * 1024, // 1 MiB refill threshold
+  ackBatchBytes: 1024 * 1024, // 1 MiB receiver acknowledgement batch
   disconnectGraceMs: 10_000, // 10s grace period for transient WebRTC disconnects
+  iceConnectTimeoutMs: 20_000, // 20s timeout for initial ICE/DataChannel establishment
   progressEmitIntervalMs: 250,
 } as const;
 
@@ -75,15 +77,19 @@ function createPeerConnection(
   isLifecycleSettled: () => boolean,
   onConnectionFailed: (reason: string) => void,
   gracePeriodMs: number = TRANSFER_CONFIG.disconnectGraceMs,
+  connectTimeoutMs: number = TRANSFER_CONFIG.iceConnectTimeoutMs,
 ): {
   pc: RTCPeerConnection;
   queueOrAddIce: (candidate: RTCIceCandidateInit) => Promise<void>;
   flushIceQueue: () => Promise<void>;
+  markConnected: () => void;
   disposeTimers: () => void;
 } {
   const pc = new RTCPeerConnection({ iceServers: DEFAULT_ICE_SERVERS });
   const pendingIce: RTCIceCandidateInit[] = [];
   let disconnectTimer: number | null = null;
+  let connectTimer: number | null = null;
+  let hasConnected = false;
   let disposed = false;
 
   const clearDisconnectTimer = () => {
@@ -93,10 +99,33 @@ function createPeerConnection(
     }
   };
 
+  const clearConnectTimer = () => {
+    if (connectTimer !== null) {
+      window.clearTimeout(connectTimer);
+      connectTimer = null;
+    }
+  };
+
+  const markConnected = () => {
+    hasConnected = true;
+    clearConnectTimer();
+  };
+
   const disposeTimers = () => {
     disposed = true;
+    clearConnectTimer();
     clearDisconnectTimer();
   };
+
+  connectTimer = window.setTimeout(() => {
+    connectTimer = null;
+    if (disposed || hasConnected || isLifecycleSettled()) {
+      return;
+    }
+    onConnectionFailed(
+      'Unable to establish peer-to-peer connection within 20 seconds.',
+    );
+  }, connectTimeoutMs);
 
   pc.onicecandidate = (event) => {
     if (!disposed && event.candidate) {
@@ -106,11 +135,13 @@ function createPeerConnection(
 
   pc.onconnectionstatechange = () => {
     if (disposed || isLifecycleSettled()) {
+      clearConnectTimer();
       clearDisconnectTimer();
       return;
     }
 
     if (pc.connectionState === 'connected') {
+      markConnected();
       clearDisconnectTimer();
     } else if (pc.connectionState === 'disconnected') {
       if (disconnectTimer === null) {
@@ -124,11 +155,13 @@ function createPeerConnection(
         }, gracePeriodMs);
       }
     } else if (pc.connectionState === 'failed') {
+      clearConnectTimer();
       clearDisconnectTimer();
       onConnectionFailed(
         'Peer-to-peer connection failed. A strict NAT or firewall may be blocking direct WebRTC.',
       );
     } else if (pc.connectionState === 'closed') {
+      clearConnectTimer();
       clearDisconnectTimer();
       if (!isLifecycleSettled()) {
         onConnectionFailed('Peer connection closed unexpectedly.');
@@ -160,7 +193,7 @@ function createPeerConnection(
     }
   };
 
-  return { pc, queueOrAddIce, flushIceQueue, disposeTimers };
+  return { pc, queueOrAddIce, flushIceQueue, markConnected, disposeTimers };
 }
 
 type SessionLifecycle =
@@ -195,7 +228,7 @@ export function createSenderTransferSession(
     cleanup();
   };
 
-  const { pc, queueOrAddIce, flushIceQueue, disposeTimers } = createPeerConnection(
+  const { pc, queueOrAddIce, flushIceQueue, markConnected, disposeTimers } = createPeerConnection(
     signaling,
     isSettled,
     failOnce,
@@ -252,40 +285,67 @@ export function createSenderTransferSession(
     let chunkIndex = 0;
     let fileCrc32 = 0;
     let lastProgressAt = 0;
+    const transferStartAt = performance.now();
+    let backpressureWaitMs = 0;
+    let fileReadMs = 0;
+    let crcAndFrameMs = 0;
 
     while (offset < file.size) {
       if (lifecycle !== 'transferring' || channel.readyState !== 'open') {
         throw new Error('Transfer was interrupted.');
       }
 
-      await waitForLowBuffer(channel);
-      if (lifecycle !== 'transferring' || channel.readyState !== 'open') {
-        throw new Error('Transfer was cancelled.');
-      }
+      const blockEnd = Math.min(offset + TRANSFER_CONFIG.readBlockBytes, file.size);
+      const readStart = performance.now();
+      const blockBuffer = await file.slice(offset, blockEnd).arrayBuffer();
+      fileReadMs += performance.now() - readStart;
+      const blockBytes = new Uint8Array(blockBuffer);
 
-      const end = Math.min(offset + metadata.chunkSizeBytes, file.size);
-      const sliceBuffer = await file.slice(offset, end).arrayBuffer();
-      const payload = new Uint8Array(sliceBuffer);
+      let blockOffset = 0;
+      while (blockOffset < blockBytes.length) {
+        if (lifecycle !== 'transferring' || channel.readyState !== 'open') {
+          throw new Error('Transfer was interrupted.');
+        }
 
-      const chunkCrc = computeCrc32(payload);
-      fileCrc32 = computeCrc32(payload, fileCrc32);
+        const bpStart = performance.now();
+        await waitForLowBuffer(channel);
+        backpressureWaitMs += performance.now() - bpStart;
+        if (lifecycle !== 'transferring' || channel.readyState !== 'open') {
+          throw new Error('Transfer was cancelled.');
+        }
 
-      // Frame: [4B chunkIndex LE][4B chunkCrc32 LE][payload]
-      const frame = new Uint8Array(CHUNK_HEADER_BYTES + payload.length);
-      const view = new DataView(frame.buffer);
-      view.setUint32(0, chunkIndex, true);
-      view.setUint32(4, chunkCrc, true);
-      frame.set(payload, CHUNK_HEADER_BYTES);
+        const chunkLen = Math.min(
+          metadata.chunkSizeBytes,
+          blockBytes.length - blockOffset,
+        );
+        const payload = blockBytes.subarray(blockOffset, blockOffset + chunkLen);
 
-      channel.send(frame.buffer);
+        const crcStart = performance.now();
+        const chunkCrc = computeCrc32(payload);
+        fileCrc32 = computeCrc32(payload, fileCrc32);
 
-      offset = end;
-      chunkIndex += 1;
+        // Frame: [4B chunkIndex LE][4B chunkCrc32 LE][payload]
+        const frame = new Uint8Array(CHUNK_HEADER_BYTES + payload.length);
+        const view = new DataView(frame.buffer);
+        view.setUint32(0, chunkIndex, true);
+        view.setUint32(4, chunkCrc, true);
+        frame.set(payload, CHUNK_HEADER_BYTES);
+        crcAndFrameMs += performance.now() - crcStart;
 
-      const now = performance.now();
-      if (now - lastProgressAt >= TRANSFER_CONFIG.progressEmitIntervalMs || offset === file.size) {
-        lastProgressAt = now;
-        callbacks.onQueuedProgress(offset, file.size);
+        channel.send(frame.buffer);
+
+        blockOffset += chunkLen;
+        offset += chunkLen;
+        chunkIndex += 1;
+
+        const now = performance.now();
+        if (
+          now - lastProgressAt >= TRANSFER_CONFIG.progressEmitIntervalMs ||
+          offset === file.size
+        ) {
+          lastProgressAt = now;
+          callbacks.onQueuedProgress(offset, file.size);
+        }
       }
     }
 
@@ -296,6 +356,24 @@ export function createSenderTransferSession(
       fileCrc32,
     };
     channel.send(JSON.stringify(eof));
+    if (import.meta.env.DEV) {
+      const totalDurationMs = performance.now() - transferStartAt;
+      const mb = file.size / (1024 * 1024);
+      const stats = {
+        fileSizeMB: Number(mb.toFixed(2)),
+        chunkSizeKiB: metadata.chunkSizeBytes / 1024,
+        chunks: chunkIndex,
+        totalDurationMs: Math.round(totalDurationMs),
+        throughputMBps: Number((mb / (totalDurationMs / 1000)).toFixed(2)),
+        backpressureWaitMs: Math.round(backpressureWaitMs),
+        fileReadMs: Math.round(fileReadMs),
+        crcAndFrameMs: Math.round(crcAndFrameMs),
+      };
+      console.info('[Chill P2P Sender Benchmark]', stats);
+      if (typeof document !== 'undefined') {
+        document.documentElement.dataset.p2pSenderBenchmark = JSON.stringify(stats);
+      }
+    }
     lifecycle = 'verifying';
     callbacks.onStateChange('verifying');
   };
@@ -307,6 +385,7 @@ export function createSenderTransferSession(
 
   dc.onopen = () => {
     if (!dc || lifecycle !== 'connecting') return;
+    markConnected();
     streamFile(dc).catch((err: unknown) => {
       const msg = err instanceof Error ? err.message : 'File streaming failed.';
       failOnce(msg);
@@ -375,6 +454,10 @@ export function createReceiverTransferSession(
   let runningFileCrc32 = 0;
   let manifestReceived = false;
   let lastProgressAt = 0;
+  let rxStartAt = 0;
+  let opfsWriteMs = 0;
+  let rxCrcMs = 0;
+  let ackCount = 0;
 
   // Settled for connection-drop purposes once verifying/finalizing or terminal
   const isSettledForConnection = () =>
@@ -406,7 +489,7 @@ export function createReceiverTransferSession(
     void cleanup(true);
   };
 
-  const { pc, queueOrAddIce, flushIceQueue, disposeTimers } = createPeerConnection(
+  const { pc, queueOrAddIce, flushIceQueue, markConnected, disposeTimers } = createPeerConnection(
     signaling,
     isSettledForConnection,
     failOnce,
@@ -434,6 +517,7 @@ export function createReceiverTransferSession(
   });
 
   pc.ondatachannel = (event) => {
+    markConnected();
     const channel = event.channel;
     channel.binaryType = 'arraybuffer';
 
@@ -459,6 +543,7 @@ export function createReceiverTransferSession(
             return;
           }
           manifestReceived = true;
+          rxStartAt = performance.now();
           lifecycle = 'transferring';
           callbacks.onStateChange('transferring');
           return;
@@ -487,13 +572,34 @@ export function createReceiverTransferSession(
             lifecycle = 'verifying';
             if (receivedBytes > lastAckedBytes) {
               lastAckedBytes = receivedBytes;
+              ackCount += 1;
               callbacks.onAcknowledgeBytes(receivedBytes);
             }
             callbacks.onStateChange('verifying');
 
+            const finalizeStart = performance.now();
             const file = await writer.finalize();
+            opfsWriteMs += performance.now() - finalizeStart;
             // If somehow cancelled/failed externally, guard against duplicate callbacks
             if (lifecycle !== 'verifying') return;
+
+            if (import.meta.env.DEV && rxStartAt > 0) {
+              const totalDurationMs = performance.now() - rxStartAt;
+              const mb = file.size / (1024 * 1024);
+              const stats = {
+                fileSizeMB: Number(mb.toFixed(2)),
+                chunks: expectedChunkIndex,
+                totalDurationMs: Math.round(totalDurationMs),
+                throughputMBps: Number((mb / (totalDurationMs / 1000)).toFixed(2)),
+                opfsWriteMs: Math.round(opfsWriteMs),
+                rxCrcMs: Math.round(rxCrcMs),
+                ackCount,
+              };
+              console.info('[Chill P2P Receiver Benchmark]', stats);
+              if (typeof document !== 'undefined') {
+                document.documentElement.dataset.p2pReceiverBenchmark = JSON.stringify(stats);
+              }
+            }
 
             lifecycle = 'completed';
             disposeTimers();
@@ -540,7 +646,9 @@ export function createReceiverTransferSession(
             );
           }
 
+          const crcStart = performance.now();
           const actualCrc = computeCrc32(payload);
+          rxCrcMs += performance.now() - crcStart;
           if (actualCrc !== expectedCrc) {
             throw new Error(`Chunk ${chunkIndex} failed CRC32 integrity check.`);
           }
@@ -553,14 +661,19 @@ export function createReceiverTransferSession(
             throw new Error('OPFS writer is not initialized.');
           }
 
+          const writeStart = performance.now();
           await writer.writeChunk(payload);
+          opfsWriteMs += performance.now() - writeStart;
 
           expectedChunkIndex += 1;
           receivedBytes += payload.byteLength;
+          const fileCrcStart = performance.now();
           runningFileCrc32 = computeCrc32(payload, runningFileCrc32);
+          rxCrcMs += performance.now() - fileCrcStart;
 
           if (receivedBytes - lastAckedBytes >= TRANSFER_CONFIG.ackBatchBytes) {
             lastAckedBytes = receivedBytes;
+            ackCount += 1;
             callbacks.onAcknowledgeBytes(receivedBytes);
           }
 
